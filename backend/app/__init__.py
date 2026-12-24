@@ -13,6 +13,14 @@ def create_app():
     db.init_app(app)
     migrate.init_app(app, db)
 
+    # Test database connection
+    with app.app_context():
+        try:
+            with db.engine.connect() as connection:
+                print("TRACEBACK DATABASE CONNECTED SUCCESSFULLY!")
+        except Exception as e:
+            print("DATABASE CONNECTION FAILED:", e)
+
     @app.route("/")
     def home():
         return {
