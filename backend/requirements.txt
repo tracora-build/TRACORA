@@ -1,0 +1,9 @@
+Flask
+Flask-SQLAlchemy
+Flask-Migrate
+Flask-CORS
+psycopg[binary]
+python-dotenv
+Flask-JWT-Extended
+Werkzeug
+Pillow
