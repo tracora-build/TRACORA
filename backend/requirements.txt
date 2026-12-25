@@ -7,3 +7,5 @@ python-dotenv
 Flask-JWT-Extended
 Werkzeug
 Pillow
+Flask-Limiter
+pyotp
