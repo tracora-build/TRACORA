@@ -11,3 +11,4 @@ from app.models.evidence_relationship import EvidenceRelationship
 from app.models.evidence_version import EvidenceVersion
 from app.models.verification_history import VerificationHistory
 from app.models.retention_policy import RetentionPolicy
+from app.models.report import Report
