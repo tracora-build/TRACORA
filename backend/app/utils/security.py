@@ -57,7 +57,7 @@ class SecurityUtils:
         return pyotp.random_base32()
 
     @staticmethod
-    def generate_totp_uri(secret, email, issuer="TRACEBACK"):
+    def generate_totp_uri(secret, email, issuer="TRACORA"):
         """Generate authenticator provisioning URI."""
 
         totp = pyotp.TOTP(secret)

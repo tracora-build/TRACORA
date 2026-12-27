@@ -53,7 +53,7 @@ class EmailService:
         body = f"""
 Hello,
 
-Thank you for registering with TRACEBACK.
+Thank you for registering with TRACORA.
 
 Please verify your email address using the link below:
 
@@ -63,12 +63,12 @@ This verification link is valid for 15 minutes.
 
 If you did not create this account, ignore this email.
 
-TRACEBACK Security Team
+TRACORA Security Team
 """
 
         return EmailService.send_email(
             recipient=recipient,
-            subject="TRACEBACK - Verify Your Email",
+            subject="TRACORA - Verify Your Email",
             body=body
         )
 
@@ -88,7 +88,7 @@ TRACEBACK Security Team
         body = f"""
 Hello,
 
-A password reset was requested for your TRACEBACK account.
+A password reset was requested for your TRACORA account.
 
 Use the link below to reset your password:
 
@@ -99,11 +99,11 @@ This link expires in 15 minutes and can only be used once.
 If you did not request this change, ignore this email.
 Your existing password will remain unchanged.
 
-TRACEBACK Security Team
+TRACORA Security Team
 """
 
         return EmailService.send_email(
             recipient=recipient,
-            subject="TRACEBACK - Password Reset",
+            subject="TRACORA - Password Reset",
             body=body
         )

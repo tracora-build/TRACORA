@@ -95,7 +95,7 @@ class ReportService:
 
             elements = [
                 Paragraph(
-                    "TRACEBACK - FORENSIC INVESTIGATION REPORT",
+                    "TRACORA - FORENSIC INVESTIGATION REPORT",
                     styles["Title"]
                 ),
                 Spacer(1, 20)

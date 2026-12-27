@@ -10,7 +10,7 @@ from app.utils.mfa_encryption import MFAEncryption
 
 class MFAService:
 
-    ISSUER_NAME = "TRACEBACK"
+    ISSUER_NAME = "TRACORA"
 
     @staticmethod
     def setup_mfa(user):
