@@ -12,3 +12,6 @@ from app.models.evidence_version import EvidenceVersion
 from app.models.verification_history import VerificationHistory
 from app.models.retention_policy import RetentionPolicy
 from app.models.report import Report
+from app.models.email_verification import EmailVerification
+from app.models.mfa_credential import MFACredential
+from app.models.password_reset import PasswordReset

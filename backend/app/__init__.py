@@ -6,8 +6,8 @@ from app.extensions import db, migrate, jwt
 
 
 def create_app():
-    app = Flask(__name__)
 
+    app = Flask(__name__)
     app.config.from_object(Config)
 
     # Initialize extensions
@@ -18,7 +18,17 @@ def create_app():
     # Register database models
     from app import models
 
-    # Register API blueprints
+    # Member 1 - Authentication and Investigator Management
+    from app.routes.auth_routes import auth_bp
+    from app.routes.email_verification_routes import email_verification_bp
+    from app.routes.mfa_routes import mfa_bp
+    from app.routes.investigator_routes import investigator_bp
+    from app.routes.case_routes import case_bp
+    from app.routes.case_invitation_routes import case_invitation_bp
+    from app.routes.evidence_acquisition_routes import evidence_acquisition_bp
+    from app.routes.password_reset_routes import password_reset_bp
+
+    # Member 2 - Evidence Security and Forensic Operations
     from app.routes.evidence_routes import evidence_bp
     from app.routes.sharing_routes import sharing_bp
     from app.routes.transfer_routes import transfer_bp
@@ -28,6 +38,17 @@ def create_app():
     from app.routes.relationship_routes import relationship_bp
     from app.routes.report_routes import report_bp
 
+    # Register Member 1 blueprints
+    app.register_blueprint(auth_bp)
+    app.register_blueprint(email_verification_bp)
+    app.register_blueprint(mfa_bp)
+    app.register_blueprint(investigator_bp)
+    app.register_blueprint(case_bp)
+    app.register_blueprint(case_invitation_bp)
+    app.register_blueprint(evidence_acquisition_bp)
+    app.register_blueprint(password_reset_bp)
+
+    # Register Member 2 blueprints
     app.register_blueprint(evidence_bp)
     app.register_blueprint(sharing_bp)
     app.register_blueprint(transfer_bp)
@@ -44,17 +65,4 @@ def create_app():
             r"/api/*": {
                 "origins": [
                     "http://localhost:5173",
-                    "http://127.0.0.1:5173"
-                ]
-            }
-        }
-    )
-
-    @app.route("/")
-    def home():
-        return {
-            "message": "TRACEBACK API is running",
-            "status": "success"
-        }
-
-    return app
+                    "http://127
