@@ -1,267 +1,137 @@
-from datetime import timedelta
+"""Authentication endpoints (/api/v1/auth/*)."""
+from __future__ import annotations
 
-from flask import Blueprint, request, jsonify
-from flask_jwt_extended import (
-    create_access_token,
-    jwt_required,
-    get_jwt_identity,
-    get_jwt
-)
+from flask import Blueprint
 
-from app.extensions import db
-from app.models.user import User
-from app.models.mfa_credential import MFACredential
+from ..extensions import limiter
+from ..services import auth_service
+from ..utils.auth import auth_required, current_session, current_user, public
+from ..utils.responses import success
+from ..utils.validation import F, json_body
 
-from app.services.auth_service import AuthService
-from app.services.email_verification_service import EmailVerificationService
-from app.services.mfa_service import MFAService
-from app.services.mfa_recovery_service import MFARecoveryService
+bp = Blueprint("auth", __name__)
+
+PASSWORD = F(required=True, max_len=128, strip=False)
+OTP = F(min_len=6, max_len=6, pattern=r"^\d{6}$")
+RECOVERY = F(min_len=8, max_len=32)
 
 
-auth_bp = Blueprint(
-    "auth",
-    __name__,
-    url_prefix="/api/auth"
-)
-
-
-def response(message, data=None, status_code=200):
-    return jsonify({
-        "status": "success",
-        "message": message,
-        "data": data or {}
-    }), status_code
-
-
-def error(message, status_code=400):
-    return jsonify({
-        "status": "error",
-        "message": message
-    }), status_code
-
-
-def create_user_access_token(user_id):
-    return create_access_token(
-        identity=str(user_id),
-        additional_claims={"token_type": "access"}
-    )
-
-
-def validate_challenge():
-    claims = get_jwt()
-
-    if claims.get("token_type") != "mfa_challenge":
-        raise PermissionError("Invalid MFA challenge token.")
-
-    return int(get_jwt_identity())
-
-
-@auth_bp.route("/register", methods=["POST"])
+@bp.post("/auth/register")
+@limiter.limit("10 per hour")
+@public
 def register():
-    data = request.get_json(silent=True) or {}
-
-    try:
-        user = AuthService.register_user(
-            full_name=data.get("full_name"),
-            email=data.get("email"),
-            password=data.get("password")
-        )
-
-        EmailVerificationService.create_verification(user)
-
-        return response(
-            "Registration successful. Verify your email.",
-            {"user_id": user.user_id},
-            201
-        )
-
-    except ValueError as exc:
-        return error(str(exc), 400)
-
-    except Exception:
-        db.session.rollback()
-        return error("Registration failed.", 500)
+    data = json_body({"email": F("email", required=True), "password": PASSWORD,
+                      "full_name": F(required=True, min_len=2, max_len=200)})
+    auth_service.register(data["email"], data["password"], data["full_name"])
+    return success(message=auth_service.GENERIC_REGISTRATION_MESSAGE, status_code=202)
 
 
-@auth_bp.route("/login", methods=["POST"])
+@bp.post("/auth/verify-email")
+@limiter.limit("20 per hour")
+@public
+def verify_email():
+    data = json_body({"token": F(required=True, min_len=20, max_len=200)})
+    user = auth_service.verify_email(data["token"])
+    return success({"email_verified": True, "account_active": user.is_active},
+                   "Email verified." + ("" if user.is_active else " An administrator must activate your account."))
+
+
+@bp.post("/auth/resend-verification")
+@limiter.limit("5 per hour")
+@public
+def resend_verification():
+    data = json_body({"email": F("email", required=True)})
+    auth_service.resend_verification(data["email"])
+    return success(message="If the account exists and is unverified, a new email has been sent.", status_code=202)
+
+
+@bp.post("/auth/login")
+@limiter.limit("10 per minute")
+@public
 def login():
-    data = request.get_json(silent=True) or {}
-
-    email = data.get("email")
-    password = data.get("password")
-
-    if not email or not password:
-        return error("Email and password are required.", 400)
-
-    try:
-        user = AuthService.login_user(email, password)
-
-        if not user:
-            return error("Invalid email or password.", 401)
-
-        if not user.is_active:
-            return error("Account is inactive.", 403)
-
-        if not user.is_email_verified:
-            return error("Email verification required.", 403)
-
-        credential = MFACredential.query.filter_by(
-            user_id=user.user_id,
-            is_enabled=True
-        ).first()
-
-        if credential:
-            challenge_token = create_access_token(
-                identity=str(user.user_id),
-                additional_claims={
-                    "token_type": "mfa_challenge"
-                },
-                expires_delta=timedelta(minutes=5)
-            )
-
-            return response(
-                "MFA verification required.",
-                {
-                    "mfa_required": True,
-                    "mfa_token": challenge_token
-                }
-            )
-
-        return response(
-            "Login successful.",
-            {
-                "mfa_required": False,
-                "access_token": create_user_access_token(
-                    user.user_id
-                ),
-                "user": {
-                    "user_id": user.user_id,
-                    "full_name": user.full_name,
-                    "email": user.email
-                }
-            }
-        )
-
-    except ValueError as exc:
-        return error(str(exc), 401)
-
-    except Exception:
-        return error("Login failed.", 500)
+    data = json_body({"email": F("email", required=True), "password": PASSWORD})
+    result = auth_service.login(data["email"], data["password"])
+    if result.get("mfa_required"):
+        return success(result, "Multi-factor authentication required.")
+    return success(result, "Signed in successfully.")
 
 
-@auth_bp.route("/mfa-login-verify", methods=["POST"])
-@jwt_required()
-def verify_mfa_login():
-    try:
-        user_id = validate_challenge()
-        data = request.get_json(silent=True) or {}
-
-        otp = data.get("otp")
-
-        if not otp:
-            return error("OTP is required.", 400)
-
-        user = db.session.get(User, user_id)
-
-        if not user or not user.is_active or not user.is_email_verified:
-            return error("Account unavailable.", 401)
-
-        verified = MFAService.verify_otp(
-            user_id=user_id,
-            otp=otp
-        )
-
-        if not verified:
-            return error("Invalid MFA code.", 401)
-
-        return response(
-            "MFA login successful.",
-            {
-                "access_token": create_user_access_token(user_id),
-                "user": {
-                    "user_id": user.user_id,
-                    "full_name": user.full_name,
-                    "email": user.email
-                }
-            }
-        )
-
-    except PermissionError as exc:
-        return error(str(exc), 401)
-
-    except Exception:
-        return error("MFA verification failed.", 500)
+@bp.post("/auth/login/mfa")
+@limiter.limit("10 per minute")
+@public
+def login_mfa():
+    data = json_body({"mfa_token": F(required=True, max_len=1000), "code": OTP, "recovery_code": RECOVERY})
+    result = auth_service.login_mfa(data["mfa_token"], data.get("code"), data.get("recovery_code"))
+    return success(result, "Signed in successfully.")
 
 
-@auth_bp.route("/mfa-recovery-login", methods=["POST"])
-@jwt_required()
-def recover_mfa_login():
-    try:
-        user_id = validate_challenge()
-        data = request.get_json(silent=True) or {}
-
-        recovery_code = data.get("recovery_code")
-
-        if not recovery_code:
-            return error("Recovery code is required.", 400)
-
-        user = db.session.get(User, user_id)
-
-        if not user or not user.is_active or not user.is_email_verified:
-            return error("Account unavailable.", 401)
-
-        verified = MFARecoveryService.verify_recovery_code(
-            user_id=user_id,
-            submitted_code=recovery_code
-        )
-
-        if not verified:
-            return error(
-                "Invalid or already used recovery code.",
-                401
-            )
-
-        return response(
-            "MFA recovery successful.",
-            {
-                "access_token": create_user_access_token(user_id),
-                "user": {
-                    "user_id": user.user_id,
-                    "full_name": user.full_name,
-                    "email": user.email
-                }
-            }
-        )
-
-    except PermissionError as exc:
-        return error(str(exc), 401)
-
-    except Exception:
-        db.session.rollback()
-        return error("MFA recovery failed.", 500)
+@bp.post("/auth/refresh")
+@limiter.limit("30 per minute")
+@auth_required(refresh=True)
+def refresh():
+    from flask import g
+    return success(auth_service.refresh(current_user(), g.jwt_claims), "Token refreshed.")
 
 
-@auth_bp.route("/me", methods=["GET"])
-@jwt_required()
-def get_profile():
-    claims = get_jwt()
+@bp.post("/auth/logout")
+@auth_required()
+def logout():
+    auth_service.logout(current_user(), current_session())
+    return success(message="Signed out.")
 
-    if claims.get("token_type") != "access":
-        return error("Full authentication required.", 401)
 
-    user_id = int(get_jwt_identity())
-    user = db.session.get(User, user_id)
+@bp.post("/auth/logout-all")
+@auth_required()
+def logout_all():
+    return success({"sessions_revoked": auth_service.logout_all(current_user())}, "All sessions revoked.")
 
-    if not user:
-        return error("User not found.", 404)
 
-    return response(
-        "Profile retrieved.",
-        {
-            "user_id": user.user_id,
-            "full_name": user.full_name,
-            "email": user.email,
-            "is_email_verified": user.is_email_verified,
-            "is_active": user.is_active
-        }
-    )
+@bp.get("/auth/sessions")
+@auth_required()
+def sessions():
+    current = current_session().id
+    return success({"items": [s.to_dict(current) for s in auth_service.list_sessions(current_user())]})
+
+
+@bp.delete("/auth/sessions/<uuid:session_id>")
+@auth_required()
+def revoke_session(session_id):
+    auth_service.revoke_session(current_user(), session_id)
+    return success(message="Session revoked.")
+
+
+@bp.post("/auth/password/change")
+@limiter.limit("10 per hour")
+@auth_required()
+def change_password():
+    data = json_body({"current_password": PASSWORD, "new_password": PASSWORD})
+    auth_service.change_password(current_user(), current_session(), data["current_password"], data["new_password"])
+    return success(message="Password changed. Other sessions were signed out.")
+
+
+@bp.post("/auth/password/forgot")
+@limiter.limit("5 per hour")
+@public
+def forgot_password():
+    data = json_body({"email": F("email", required=True)})
+    auth_service.request_password_reset(data["email"])
+    return success(message="If the account exists, a password reset email has been sent.", status_code=202)
+
+
+@bp.post("/auth/password/reset")
+@limiter.limit("10 per hour")
+@public
+def reset_password():
+    data = json_body({"token": F(required=True, min_len=20, max_len=200), "new_password": PASSWORD})
+    auth_service.confirm_password_reset(data["token"], data["new_password"])
+    return success(message="Password reset. Please sign in.")
+
+
+@bp.post("/auth/step-up")
+@limiter.limit("10 per minute")
+@auth_required()
+def step_up():
+    data = json_body({"password": PASSWORD, "code": OTP, "recovery_code": RECOVERY})
+    result = auth_service.step_up(current_user(), current_session(), data["password"], data.get("code"),
+                                  data.get("recovery_code"))
+    return success(result, "Re-authentication successful.")

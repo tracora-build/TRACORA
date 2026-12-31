@@ -1,253 +1,183 @@
-import hashlib
-import json
-from datetime import datetime, timezone
+"""Hash-chained audit trail with Ed25519-signed checkpoints and signed exports.
 
-from sqlalchemy import func
+Design
+------
+* Each entry stores ``prev_hash`` and ``entry_hash = SHA256(prev_hash | canonical_json(payload))``.
+* Writers serialise on a transaction-scoped PostgreSQL advisory lock, so the chain is linear even
+  under concurrency, and the audit row commits atomically with the business operation it describes.
+* ``audit_logs`` is append-only at the database level (triggers). Checkpoints sign the head of the
+  chain with Ed25519, so removal/rewrite of history is detectable even by someone who can bypass
+  the triggers (database owner) - unless they also hold the signing key.
+"""
+from __future__ import annotations
 
-from app.extensions import db
-from app.models.audit_log import AuditLog
-from app.models.audit_checkpoint import AuditCheckpoint
+import logging
+from typing import Any
+
+from flask import current_app, g, has_request_context
+from sqlalchemy import func, select, text
+
+from ..extensions import db
+from ..models import AuditCheckpoint, AuditLog
+from ..utils.hashing import GENESIS_HASH, canonical_json, normalize_json, sha256_hex
+from ..utils.security import get_client_ip, get_user_agent, utcnow
+
+logger = logging.getLogger("tracora.audit")
+
+AUDIT_LOCK_KEY = 0x54524143  # arbitrary, stable advisory-lock id ("TRAC")
+EXPORT_MAX_ENTRIES = 10_000
+_SENSITIVE_KEYS = {"password", "new_password", "current_password", "token", "secret", "code", "otp",
+                   "authorization", "refresh_token", "access_token", "recovery_code", "mfa_token"}
 
 
-class AuditService:
+def _scrub(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: ("[REDACTED]" if str(k).lower() in _SENSITIVE_KEYS else _scrub(v)) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_scrub(v) for v in value]
+    return value
 
-    @staticmethod
-    def _canonical_json(data):
-        return json.dumps(
-            data,
-            sort_keys=True,
-            separators=(",", ":"),
-            default=str
-        )
 
-    @staticmethod
-    def _calculate_log_hash(data):
-        return hashlib.sha256(
-            AuditService._canonical_json(data).encode("utf-8")
-        ).hexdigest()
+def compute_entry_hash(prev_hash: str, payload: dict) -> str:
+    return sha256_hex(prev_hash.encode("ascii") + b"|" + canonical_json(payload))
 
-    @staticmethod
-    def log_event(
-        user_id,
-        action,
-        case_id=None,
-        evidence_id=None,
-        result="SUCCESS",
-        ip_address=None,
-        details=None
-    ):
-        try:
-            latest = (
-                AuditLog.query
-                .order_by(AuditLog.log_id.desc())
-                .with_for_update()
-                .first()
-            )
 
-            previous_hash = (
-                latest.current_hash if latest else "GENESIS"
-            )
+def lock_chain() -> None:
+    db.session.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": AUDIT_LOCK_KEY})
 
-            timestamp = datetime.now(timezone.utc)
 
-            description = details
-
-            payload = {
-                "user_id": user_id,
-                "case_id": case_id,
-                "evidence_id": evidence_id,
-                "action": action,
-                "timestamp": timestamp.isoformat(),
-                "result": result,
-                "ip_address": ip_address,
-                "description": description,
-                "previous_hash": previous_hash
-            }
-
-            current_hash = AuditService._calculate_log_hash(payload)
-
-            log = AuditLog(
-                user_id=user_id,
-                case_id=case_id,
-                evidence_id=evidence_id,
-                action=action,
-                timestamp=timestamp,
-                result=result,
-                ip_address=ip_address,
-                description=description,
-                previous_hash=previous_hash,
-                current_hash=current_hash
-            )
-
-            db.session.add(log)
-            db.session.commit()
-
-            return log
-
-        except Exception:
-            db.session.rollback()
-            raise
-
-    @staticmethod
-    def get_evidence_history(evidence_id):
-        return AuditLog.query.filter_by(
-            evidence_id=evidence_id
-        ).order_by(
-            AuditLog.log_id.asc()
-        ).all()
-
-    @staticmethod
-    def get_case_history(case_id):
-        return AuditLog.query.filter_by(
-            case_id=case_id
-        ).order_by(
-            AuditLog.log_id.asc()
-        ).all()
-
-    @staticmethod
-    def verify_chain():
-        logs = AuditLog.query.order_by(
-            AuditLog.log_id.asc()
-        ).all()
-
-        expected_previous_hash = "GENESIS"
-
-        for log in logs:
-
-            timestamp = log.timestamp
-
-            if timestamp.tzinfo is None:
-                timestamp = timestamp.replace(tzinfo=timezone.utc)
-
-            payload = {
-                "user_id": log.user_id,
-                "case_id": log.case_id,
-                "evidence_id": log.evidence_id,
-                "action": log.action,
-                "timestamp": timestamp.isoformat(),
-                "result": log.result,
-                "ip_address": log.ip_address,
-                "description": log.description,
-                "previous_hash": log.previous_hash
-            }
-
-            calculated_hash = AuditService._calculate_log_hash(payload)
-
-            if log.previous_hash != expected_previous_hash:
-                return False
-
-            if log.current_hash != calculated_hash:
-                return False
-
-            expected_previous_hash = log.current_hash
-
-        return True
-
-    @staticmethod
-    def create_checkpoint(case_id=None):
-
-        query = AuditLog.query.order_by(AuditLog.log_id.asc())
-
-        if case_id is not None:
-            query = query.filter_by(case_id=case_id)
-
-        logs = query.all()
-
-        if not logs:
-            raise ValueError("Cannot create checkpoint without audit logs.")
-
-        latest_checkpoint_query = AuditCheckpoint.query.order_by(
-            AuditCheckpoint.checkpoint_id.desc()
-        )
-
-        if case_id is not None:
-            latest_checkpoint_query = latest_checkpoint_query.filter_by(
-                case_id=case_id
-            )
-
-        previous_checkpoint = latest_checkpoint_query.first()
-
-        checkpoint_data = [
-            {
-                "log_id": log.log_id,
-                "current_hash": log.current_hash
-            }
-            for log in logs
-        ]
-
-        checkpoint_hash = AuditService._calculate_log_hash(
-            checkpoint_data
-        )
-
-        checkpoint = AuditCheckpoint(
-            case_id=case_id,
-            first_log_id=logs[0].log_id,
-            last_log_id=logs[-1].log_id,
-            total_logs=len(logs),
-            checkpoint_hash=checkpoint_hash,
-            previous_checkpoint_hash=(
-                previous_checkpoint.checkpoint_hash
-                if previous_checkpoint else None
-            ),
-            created_at=datetime.now(timezone.utc),
-            verification_status="PENDING"
-        )
-
-        db.session.add(checkpoint)
+def record(event_type: str, *, category: str, outcome: str = "success", actor_id=None,
+           resource_type: str | None = None, resource_id=None, case_id=None,
+           details: dict | None = None, commit: bool = False) -> AuditLog:
+    """Append an audit entry inside the caller's transaction (``commit=True`` to persist immediately)."""
+    lock_chain()
+    prev_hash = db.session.execute(
+        select(AuditLog.entry_hash).order_by(AuditLog.id.desc()).limit(1)
+    ).scalar() or GENESIS_HASH
+    entry = AuditLog(
+        event_type=event_type, category=category, outcome=outcome, actor_id=actor_id,
+        ip_address=get_client_ip() if has_request_context() else None,
+        user_agent=get_user_agent() if has_request_context() else None,
+        request_id=getattr(g, "request_id", None) if has_request_context() else None,
+        resource_type=resource_type, resource_id=str(resource_id) if resource_id is not None else None,
+        case_id=case_id, details=normalize_json(_scrub(details or {})),
+        created_at=utcnow(), prev_hash=prev_hash, entry_hash=GENESIS_HASH,
+    )
+    entry.entry_hash = compute_entry_hash(prev_hash, entry.hash_payload())
+    db.session.add(entry)
+    db.session.flush()
+    if commit:
         db.session.commit()
+    return entry
 
-        return checkpoint
 
-    @staticmethod
-    def verify_checkpoint(checkpoint_id):
+def _keyring():
+    return current_app.extensions["tracora_signing"]
 
-        checkpoint = db.session.get(
-            AuditCheckpoint,
-            checkpoint_id
-        )
 
-        if not checkpoint:
-            raise ValueError("Checkpoint not found.")
+def verify_chain() -> dict:
+    """Verify every link, every entry hash and every signed checkpoint."""
+    errors: list[dict] = []
+    prev_hash, checked, last_id = GENESIS_HASH, 0, 0
+    while True:
+        batch = db.session.execute(
+            select(AuditLog).where(AuditLog.id > last_id).order_by(AuditLog.id).limit(1000)
+        ).scalars().all()
+        if not batch:
+            break
+        for entry in batch:
+            if entry.prev_hash != prev_hash:
+                errors.append({"entry_id": entry.id, "error": "broken_link"})
+            if compute_entry_hash(entry.prev_hash, entry.hash_payload()) != entry.entry_hash:
+                errors.append({"entry_id": entry.id, "error": "entry_hash_mismatch"})
+            prev_hash = entry.entry_hash
+            last_id = entry.id
+            checked += 1
+        db.session.expire_all()
+    checkpoints = db.session.execute(select(AuditCheckpoint).order_by(AuditCheckpoint.id)).scalars().all()
+    for cp in checkpoints:
+        entry = db.session.get(AuditLog, cp.last_log_id)
+        if entry is None:
+            errors.append({"checkpoint_id": cp.id, "error": "checkpoint_entry_missing"})
+        elif entry.entry_hash != cp.chain_hash:
+            errors.append({"checkpoint_id": cp.id, "error": "checkpoint_hash_mismatch"})
+        count = db.session.execute(select(func.count(AuditLog.id)).where(AuditLog.id <= cp.last_log_id)).scalar()
+        if count != cp.entries_count:
+            errors.append({"checkpoint_id": cp.id, "error": "entries_removed_before_checkpoint"})
+        message = AuditCheckpoint.signing_message(cp.last_log_id, cp.entries_count, cp.chain_hash)
+        if not _keyring().verify(cp.key_id, message, cp.signature):
+            errors.append({"checkpoint_id": cp.id, "error": "invalid_signature"})
+    return {"valid": not errors, "entries_checked": checked, "checkpoints_checked": len(checkpoints),
+            "head_hash": prev_hash, "errors": errors[:100], "verified_at": utcnow().isoformat()}
 
-        query = AuditLog.query.order_by(AuditLog.log_id.asc())
 
-        if checkpoint.case_id is not None:
-            query = query.filter_by(case_id=checkpoint.case_id)
+def create_checkpoint(actor_id=None) -> AuditCheckpoint | None:
+    lock_chain()
+    last = db.session.execute(select(AuditLog).order_by(AuditLog.id.desc()).limit(1)).scalar_one_or_none()
+    if last is None:
+        return None
+    existing = db.session.execute(
+        select(AuditCheckpoint).where(AuditCheckpoint.last_log_id == last.id)
+    ).scalar_one_or_none()
+    if existing:
+        db.session.rollback()
+        return existing
+    count = db.session.execute(select(func.count(AuditLog.id))).scalar()
+    key_id, signature = _keyring().sign(AuditCheckpoint.signing_message(last.id, count, last.entry_hash))
+    checkpoint = AuditCheckpoint(last_log_id=last.id, entries_count=count, chain_hash=last.entry_hash,
+                                 signature=signature, key_id=key_id, created_by=actor_id)
+    db.session.add(checkpoint)
+    db.session.flush()
+    record("audit.checkpoint_created", category="audit", actor_id=actor_id, resource_type="audit_checkpoint",
+           resource_id=checkpoint.id, details={"last_log_id": last.id, "entries_count": count, "key_id": key_id})
+    db.session.commit()
+    return checkpoint
 
-        logs = query.all()
 
-        if not logs:
-            return False
+def export_bundle(actor_id, *, from_id: int = 1, limit: int = 1000) -> dict:
+    """Signed export. Verify offline with ``scripts/verify_audit_export.py``."""
+    limit = max(1, min(limit, EXPORT_MAX_ENTRIES))
+    entries = db.session.execute(
+        select(AuditLog).where(AuditLog.id >= from_id).order_by(AuditLog.id).limit(limit)
+    ).scalars().all()
+    checkpoints: list[AuditCheckpoint] = []
+    if entries:
+        checkpoints = db.session.execute(
+            select(AuditCheckpoint).where(AuditCheckpoint.last_log_id.between(entries[0].id, entries[-1].id))
+            .order_by(AuditCheckpoint.id)
+        ).scalars().all()
+    bundle = {
+        "format": "tracora-audit-export-v1",
+        "exported_at": utcnow().isoformat(),
+        "exported_by": str(actor_id),
+        "genesis_hash": GENESIS_HASH,
+        "entries": [e.to_dict() for e in entries],
+        "checkpoints": [c.to_dict() for c in checkpoints],
+        "public_keys": _keyring().public_keys(),
+    }
+    key_id, signature = _keyring().sign(canonical_json(bundle))
+    bundle["export_signature"] = {"key_id": key_id, "algorithm": "Ed25519", "signature": signature}
+    record("audit.exported", category="audit", actor_id=actor_id, details={
+        "from_id": from_id, "entries": len(entries), "key_id": key_id})
+    db.session.commit()
+    return bundle
 
-        if len(logs) != checkpoint.total_logs:
-            return False
 
-        if logs[0].log_id != checkpoint.first_log_id:
-            return False
-
-        if logs[-1].log_id != checkpoint.last_log_id:
-            return False
-
-        checkpoint_data = [
-            {
-                "log_id": log.log_id,
-                "current_hash": log.current_hash
-            }
-            for log in logs
-        ]
-
-        calculated_hash = AuditService._calculate_log_hash(
-            checkpoint_data
-        )
-
-        verified = (
-            calculated_hash == checkpoint.checkpoint_hash
-        )
-
-        checkpoint.verification_status = (
-            "VERIFIED" if verified else "FAILED"
-        )
-
-        db.session.commit()
-
-        return verified
+def query_entries(*, actor_id=None, category=None, event_type=None, outcome=None, case_id=None,
+                  since=None, until=None):
+    query = AuditLog.query
+    if actor_id:
+        query = query.filter(AuditLog.actor_id == actor_id)
+    if category:
+        query = query.filter(AuditLog.category == category)
+    if event_type:
+        query = query.filter(AuditLog.event_type == event_type)
+    if outcome:
+        query = query.filter(AuditLog.outcome == outcome)
+    if case_id:
+        query = query.filter(AuditLog.case_id == case_id)
+    if since:
+        query = query.filter(AuditLog.created_at >= since)
+    if until:
+        query = query.filter(AuditLog.created_at <= until)
+    return query

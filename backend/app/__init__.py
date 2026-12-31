@@ -1,81 +1,84 @@
+"""TRACORA application factory."""
+from __future__ import annotations
+
+import logging
+import os
+
+from dotenv import load_dotenv
 from flask import Flask
-from flask_cors import CORS
+from sqlalchemy import text
+from werkzeug.middleware.proxy_fix import ProxyFix
 
-from app.config import Config
-from app.extensions import db, migrate, jwt
+from .config import get_config
+from .errors import register_error_handlers
+from .extensions import cors, db, jwt, limiter, migrate
+from .logging_config import configure_logging
+
+BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def create_app():
-
+def create_app(config_name: str | None = None) -> Flask:
+    load_dotenv(os.path.join(BACKEND_DIR, ".env"))
+    config = get_config(config_name)
     app = Flask(__name__)
-    app.config.from_object(Config)
+    app.config.from_object(config)
+    configure_logging(app.config["LOG_LEVEL"], app.config["LOG_JSON"])
+    log = logging.getLogger("tracora")
+    for name in config.EPHEMERAL_SECRETS:
+        log.warning("%s not configured: using an ephemeral value (development/testing only).", name)
 
-    # Initialize extensions
+    if app.config["TRUSTED_PROXY_COUNT"]:
+        n = app.config["TRUSTED_PROXY_COUNT"]
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=n, x_proto=n, x_host=n)  # type: ignore[method-assign]
+
     db.init_app(app)
+    migrate.init_app(app, db, directory=os.path.join(BACKEND_DIR, "migrations"))
     jwt.init_app(app)
-    migrate.init_app(app, db)
-
-    # Register database models
-    from app import models
-
-    # Member 1 - Authentication and Investigator Management
-    from app.routes.auth_routes import auth_bp
-    from app.routes.email_verification_routes import email_verification_bp
-    from app.routes.mfa_routes import mfa_bp
-    from app.routes.investigator_routes import investigator_bp
-    from app.routes.case_routes import case_bp
-    from app.routes.case_invitation_routes import case_invitation_bp
-    from app.routes.evidence_acquisition_routes import evidence_acquisition_bp
-    from app.routes.password_reset_routes import password_reset_bp
-
-    # Member 2 - Evidence Security and Forensic Operations
-    from app.routes.evidence_routes import evidence_bp
-    from app.routes.sharing_routes import sharing_bp
-    from app.routes.transfer_routes import transfer_bp
-    from app.routes.version_routes import version_bp
-    from app.routes.retention_routes import retention_bp
-    from app.routes.audit_routes import audit_bp
-    from app.routes.relationship_routes import relationship_bp
-    from app.routes.report_routes import report_bp
-
-    # Register Member 1 blueprints
-    app.register_blueprint(auth_bp)
-    app.register_blueprint(email_verification_bp)
-    app.register_blueprint(mfa_bp)
-    app.register_blueprint(investigator_bp)
-    app.register_blueprint(case_bp)
-    app.register_blueprint(case_invitation_bp)
-    app.register_blueprint(evidence_acquisition_bp)
-    app.register_blueprint(password_reset_bp)
-
-    # Register Member 2 blueprints
-    app.register_blueprint(evidence_bp)
-    app.register_blueprint(sharing_bp)
-    app.register_blueprint(transfer_bp)
-    app.register_blueprint(version_bp)
-    app.register_blueprint(retention_bp)
-    app.register_blueprint(audit_bp)
-    app.register_blueprint(relationship_bp)
-    app.register_blueprint(report_bp)
-
-    # Configure CORS
-    CORS(
+    limiter.init_app(app)
+    cors.init_app(
         app,
-        resources={
-            r"/api/*": {
-                "origins": [
-                    "http://localhost:5173",
-                    "http://127.0.0.1:5173"
-                ]
-            }
-        }
+        resources={r"/api/*": {
+            "origins": app.config["CORS_ORIGINS"],
+            "methods": ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            "allow_headers": ["Authorization", "Content-Type", "X-Request-ID"],
+            "expose_headers": ["X-Request-ID", "Retry-After", "Content-Disposition", "X-Report-Id",
+                               "X-Report-Content-SHA256", "X-Report-Signature", "X-Report-Signature-Key-Id"],
+            "supports_credentials": False, "max_age": 600,
+        }},
     )
 
-    @app.route("/")
-    def home():
-        return {
-            "message": "TRACORA API is running",
-            "status": "success"
-        }
+    from . import models  # noqa: F401  (register metadata)
+    from .db_security import register_session_events
+    from .middleware import register_access_control, register_request_security
+    from .routes import register_blueprints
+    from .services import storage_service
+    from .utils.auth import public, register_jwt_callbacks
+    from .utils.mfa_encryption import MFAEncryptor
+    from .utils.signing import SigningKeyRing
 
+    app.extensions["tracora_mfa_encryptor"] = MFAEncryptor(app.config["MFA_ENCRYPTION_KEYS"])
+    app.extensions["tracora_signing"] = SigningKeyRing(app.config["AUDIT_SIGNING_KEYS"])
+    app.extensions["tracora_storage"] = storage_service.build_storage(app.config)
+
+    register_error_handlers(app)
+    register_request_security(app)
+    register_access_control(app)
+    register_jwt_callbacks()
+    register_session_events()
+    register_blueprints(app)
+
+    @app.get("/api/health")
+    @public
+    def health():
+        from .utils.responses import success
+        try:
+            db.session.execute(text("SELECT 1"))
+        except Exception:  # noqa: BLE001 - health must never raise
+            log.exception("health_check_database_failure")
+            from .errors import error_response
+            return error_response(503, "service_unavailable", "Database unavailable.")
+        return success({"service": "tracora-backend", "database": "ok"}, "Healthy.")
+
+    from .cli import register_cli
+    register_cli(app)
     return app

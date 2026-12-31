@@ -30,3 +30,20 @@ htmlcov/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Local backup - never push
+/backend_backup/
+
+# Frontend dependencies and build output
+/frontend/node_modules/
+/frontend/dist/
+
+# Local environment files
+/frontend/.env
+/frontend/.env.*
+!/frontend/.env.example
+
+# Python environment
+/backend/.venv/
+# Generated test results
+/backend/test-results.xml

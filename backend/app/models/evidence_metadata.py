@@ -1,82 +1,35 @@
-from datetime import datetime, timezone
+"""Acquisition metadata recorded for each evidence item."""
+from __future__ import annotations
 
-from app.extensions import db
+from sqlalchemy.dialects.postgresql import JSONB
+
+from ..extensions import db
+from .base import iso, sid, ts_col, uuid_fk, uuid_pk
 
 
 class EvidenceMetadata(db.Model):
-
     __tablename__ = "evidence_metadata"
 
-    metadata_id = db.Column(
-        db.Integer,
-        primary_key=True,
-        autoincrement=True
-    )
+    id = uuid_pk()
+    evidence_id = uuid_fk("evidence.id", unique=True)
+    source_device = db.Column(db.String(255), nullable=True)
+    acquisition_method = db.Column(db.String(255), nullable=True)
+    acquisition_tool = db.Column(db.String(255), nullable=True)
+    tool_version = db.Column(db.String(64), nullable=True)
+    collection_location = db.Column(db.String(255), nullable=True)
+    collected_at = ts_col(nullable=True, default=False)
+    notes = db.Column(db.Text, nullable=True)
+    extra = db.Column(JSONB, nullable=False, default=dict, server_default=db.text("'{}'::jsonb"))
+    created_at = ts_col()
 
-    evidence_id = db.Column(
-        db.Integer,
-        db.ForeignKey("evidence.evidence_id"),
-        nullable=False,
-        unique=True,
-        index=True
-    )
-
-    file_format = db.Column(
-        db.String(50),
-        nullable=True
-    )
-
-    image_width = db.Column(
-        db.Integer,
-        nullable=True
-    )
-
-    image_height = db.Column(
-        db.Integer,
-        nullable=True
-    )
-
-    camera_make = db.Column(
-        db.String(100),
-        nullable=True
-    )
-
-    camera_model = db.Column(
-        db.String(100),
-        nullable=True
-    )
-
-    software_used = db.Column(
-        db.String(150),
-        nullable=True
-    )
-
-    original_creation_time = db.Column(
-        db.DateTime(timezone=True),
-        nullable=True
-    )
-
-    metadata_json = db.Column(
-        db.JSON,
-        nullable=True
-    )
-
-    extracted_at = db.Column(
-        db.DateTime(timezone=True),
-        default=lambda: datetime.now(timezone.utc),
-        nullable=False
-    )
-
-    __table_args__ = (
-        db.CheckConstraint(
-            "image_width IS NULL OR image_width >= 0",
-            name="check_metadata_image_width"
-        ),
-        db.CheckConstraint(
-            "image_height IS NULL OR image_height >= 0",
-            name="check_metadata_image_height"
-        ),
-    )
-
-    def __repr__(self):
-        return f"<EvidenceMetadata {self.metadata_id}>"
+    def to_dict(self) -> dict:
+        return {
+            "source_device": self.source_device,
+            "acquisition_method": self.acquisition_method,
+            "acquisition_tool": self.acquisition_tool,
+            "tool_version": self.tool_version,
+            "collection_location": self.collection_location,
+            "collected_at": iso(self.collected_at),
+            "notes": self.notes,
+            "extra": self.extra or {},
+        }

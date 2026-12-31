@@ -1,141 +1,184 @@
-import uuid
-import hashlib
-from sqlalchemy import or_
+"""Evidence custody transfers (push = offer, pull = request) with concurrency-safe handling.
 
-from app.extensions import db
-from app.models.evidence import Evidence
-from app.models.transfer import Transfer
-from app.models.case_investigator import CaseInvestigator
-from app.services.storage_service import StorageService
+Concurrency: every operation first takes ``SELECT ... FOR UPDATE`` on the evidence row, which
+serialises competing transfers; a partial unique index (one ``pending`` transfer per evidence)
+is the database-level backstop.
+"""
+from __future__ import annotations
+
+from datetime import timedelta
+
+from flask import current_app
+from sqlalchemy import func, select
+
+from ..errors import ConflictError, NotFoundError, PermissionDenied
+from ..extensions import db
+from ..models import CaseMembership, Evidence, EvidenceTransfer, User
+from ..utils.security import utcnow
+from . import audit_service, case_service, custody_service
+
+NON_TRANSFERABLE = ("archived", "released", "quarantined")
 
 
-class TransferService:
+def has_pending_transfer(evidence_id) -> bool:
+    return bool(db.session.execute(select(func.count(EvidenceTransfer.id)).where(
+        EvidenceTransfer.evidence_id == evidence_id, EvidenceTransfer.status == "pending")).scalar())
 
-    @staticmethod
-    def _hash(data):
-        return hashlib.sha256(data).hexdigest()
 
-    @staticmethod
-    def initiate_transfer(evidence_id, sender_id, receiver_id, notes=None):
-        if sender_id == receiver_id:
-            raise ValueError("Cannot transfer evidence to yourself.")
+def _expire_if_needed(evidence: Evidence, actor_id) -> None:
+    """Mark a stale pending transfer expired (with a custody entry) so a new one can be created."""
+    stale = db.session.execute(select(EvidenceTransfer).where(
+        EvidenceTransfer.evidence_id == evidence.id, EvidenceTransfer.status == "pending",
+        EvidenceTransfer.expires_at <= utcnow()).with_for_update(of=EvidenceTransfer)).scalar_one_or_none()
+    if stale:
+        stale.status, stale.responded_at = "expired", utcnow()
+        custody_service.record_event(evidence, actor_id, "transfer_cancelled", transfer_id=stale.id,
+                                     verification={"reason": "expired"},
+                                     hash_info={"sha256": evidence.sha256})
+        db.session.flush()
 
-        evidence = Evidence.query.filter_by(
-            evidence_id=evidence_id,
-            owner_id=sender_id,
-            status="ACTIVE"
-        ).first()
 
-        if not evidence or not evidence.storage_path:
-            raise ValueError("Evidence not found or unavailable.")
+def create_transfer(user: User, evidence_id, *, kind: str, to_user_id, reason: str) -> EvidenceTransfer:
+    evidence = custody_service.lock_evidence(evidence_id)
+    if evidence is None:
+        raise NotFoundError("Evidence not found.")
+    case_service.authorize_case(user, evidence.case_id, "evidence:transfer")
+    if evidence.status in NON_TRANSFERABLE:
+        raise ConflictError(f"Evidence in status '{evidence.status}' cannot be transferred.",
+                            code="evidence_not_transferable")
+    _expire_if_needed(evidence, user.id)
+    if has_pending_transfer(evidence.id):
+        raise ConflictError("A transfer for this evidence is already pending.", code="transfer_pending")
+    if kind == "push":
+        if evidence.current_custodian_id != user.id:
+            audit_service.record("transfer.denied_not_custodian", category="security", outcome="denied",
+                                 actor_id=user.id, resource_type="evidence", resource_id=evidence.id,
+                                 case_id=evidence.case_id, commit=True)
+            raise PermissionDenied("Only the current custodian can transfer this evidence.", code="not_custodian")
+        from_id, target_id = user.id, to_user_id
+    else:
+        from_id, target_id = evidence.current_custodian_id, user.id
+        if from_id == user.id:
+            raise ConflictError("You already hold custody of this evidence.", code="already_custodian")
+    if target_id == from_id:
+        raise ConflictError("The recipient already holds custody.", code="already_custodian")
+    target = db.session.get(User, target_id)
+    membership = db.session.execute(select(CaseMembership).where(
+        CaseMembership.case_id == evidence.case_id, CaseMembership.user_id == target_id,
+        CaseMembership.is_active.is_(True))).scalar_one_or_none()
+    if target is None or not target.is_active or membership is None or \
+            "evidence:transfer" not in case_service.CASE_CAPABILITIES[membership.role]:
+        raise ConflictError("The recipient must be an active case member able to hold custody.",
+                            code="invalid_recipient")
+    transfer = EvidenceTransfer(
+        evidence_id=evidence.id, case_id=evidence.case_id, from_user_id=from_id, to_user_id=target_id,
+        initiated_by=user.id, kind=kind, reason=reason,
+        expires_at=utcnow() + timedelta(days=current_app.config["TRANSFER_TTL_DAYS"]))
+    db.session.add(transfer)
+    db.session.flush()
+    custody_service.record_event(
+        evidence, user.id, "transfer_requested", transfer_id=transfer.id,
+        previous_state=custody_service.evidence_state(evidence),
+        new_state={"pending_custodian_id": str(target_id), "kind": kind}, hash_info={"sha256": evidence.sha256},
+        verification={"reason": reason})
+    audit_service.record("transfer.requested", category="custody", actor_id=user.id, resource_type="transfer",
+                         resource_id=transfer.id, case_id=evidence.case_id,
+                         details={"evidence_id": str(evidence.id), "from": str(from_id), "to": str(target_id),
+                                  "kind": kind})
+    db.session.commit()
+    return transfer
 
-        receiver = CaseInvestigator.query.filter_by(
-            case_id=evidence.case_id,
-            user_id=receiver_id,
-            invitation_status="ACCEPTED"
-        ).first()
 
-        if not receiver:
-            raise ValueError("Receiver is not an accepted case investigator.")
+def _load_for_response(transfer_id) -> tuple[EvidenceTransfer, Evidence]:
+    preview = db.session.get(EvidenceTransfer, transfer_id)
+    if preview is None:
+        raise NotFoundError("Transfer not found.")
+    evidence = custody_service.lock_evidence(preview.evidence_id)
+    transfer = db.session.execute(select(EvidenceTransfer).where(EvidenceTransfer.id == transfer_id)
+                                  .with_for_update(of=EvidenceTransfer)
+                                  .execution_options(populate_existing=True)).scalar_one()
+    return transfer, evidence
 
-        original_data = StorageService.download_file(evidence.storage_path)
-        original_hash = TransferService._hash(original_data)
 
-        if original_hash != evidence.sha256_hash:
-            raise ValueError("Original evidence integrity verification failed.")
-
-        destination = (
-            f"cases/{evidence.case_id}/transfers/{uuid.uuid4().hex}"
-        )
-
-        client = StorageService._get_client()
-        bucket = StorageService._get_bucket()
-        uploaded = False
-
-        try:
-            client.storage.from_(bucket).upload(
-                path=destination,
-                file=original_data,
-                file_options={
-                    "content-type": "application/octet-stream",
-                    "upsert": "false"
-                }
-            )
-            uploaded = True
-
-            copied = StorageService.download_file(destination)
-
-            if TransferService._hash(copied) != original_hash:
-                raise ValueError("Transferred copy verification failed.")
-
-            transfer = Transfer(
-                evidence_id=evidence_id,
-                case_id=evidence.case_id,
-                sender_id=sender_id,
-                receiver_id=receiver_id,
-                source_storage_path=evidence.storage_path,
-                destination_storage_path=destination,
-                original_hash=original_hash,
-                received_hash=None,
-                transfer_status="PENDING",
-                receipt_verified=False,
-                notes=notes
-            )
-
-            db.session.add(transfer)
-            db.session.commit()
-            return transfer
-
-        except Exception:
-            db.session.rollback()
-            if uploaded:
-                try:
-                    StorageService.delete_file(destination)
-                except Exception:
-                    pass
-            raise
-
-    @staticmethod
-    def verify_receipt(transfer_id, receiver_id):
-        transfer = Transfer.query.filter_by(
-            transfer_id=transfer_id,
-            receiver_id=receiver_id
-        ).first()
-
-        if not transfer:
-            raise ValueError("Transfer not found.")
-
-        if transfer.transfer_status != "PENDING":
-            raise ValueError("Transfer is not pending.")
-
-        copied = StorageService.download_file(
-            transfer.destination_storage_path
-        )
-
-        received_hash = TransferService._hash(copied)
-        transfer.received_hash = received_hash
-
-        if received_hash == transfer.original_hash:
-            transfer.receipt_verified = True
-            transfer.transfer_status = "COMPLETED"
-        else:
-            transfer.receipt_verified = False
-            transfer.transfer_status = "FAILED"
-
+def respond(user: User, transfer_id, *, accept: bool, note: str | None) -> EvidenceTransfer:
+    transfer, evidence = _load_for_response(transfer_id)
+    if user.id != transfer.responder_id:
+        raise NotFoundError("Transfer not found.")
+    if transfer.status != "pending":
+        raise ConflictError(f"The transfer is already {transfer.status}.", code="transfer_not_pending")
+    now = utcnow()
+    if transfer.expires_at <= now:
+        transfer.status, transfer.responded_at = "expired", now
+        custody_service.record_event(evidence, user.id, "transfer_cancelled", transfer_id=transfer.id,
+                                     verification={"reason": "expired"}, hash_info={"sha256": evidence.sha256})
         db.session.commit()
-        return transfer
+        raise ConflictError("The transfer has expired.", code="transfer_expired")
+    previous = custody_service.evidence_state(evidence)
+    transfer.responded_by, transfer.responded_at, transfer.response_note = user.id, now, note
+    if accept:
+        if evidence.current_custodian_id != transfer.from_user_id:
+            transfer.status = "cancelled"
+            db.session.commit()
+            raise ConflictError("Custody changed since the request was created.", code="custody_changed")
+        membership_ok = db.session.execute(select(CaseMembership.id).where(
+            CaseMembership.case_id == evidence.case_id, CaseMembership.user_id == transfer.to_user_id,
+            CaseMembership.is_active.is_(True))).scalar_one_or_none()
+        if not membership_ok:
+            transfer.status = "cancelled"
+            db.session.commit()
+            raise ConflictError("The recipient is no longer a member of the case.", code="invalid_recipient")
+        transfer.status = "accepted"
+        evidence.current_custodian_id = transfer.to_user_id
+    else:
+        transfer.status = "rejected"
+    custody_service.record_event(
+        evidence, user.id, "transfer_accepted" if accept else "transfer_rejected", transfer_id=transfer.id,
+        previous_state=previous, new_state=custody_service.evidence_state(evidence),
+        hash_info={"sha256": evidence.sha256},
+        verification={"from_user_id": str(transfer.from_user_id), "to_user_id": str(transfer.to_user_id),
+                      "note": note})
+    audit_service.record("transfer.accepted" if accept else "transfer.rejected", category="custody",
+                         actor_id=user.id, resource_type="transfer", resource_id=transfer.id,
+                         case_id=evidence.case_id, details={"evidence_id": str(evidence.id)})
+    db.session.commit()
+    return transfer
 
-    @staticmethod
-    def get_transfer(transfer_id, user_id):
-        transfer = Transfer.query.filter(
-            Transfer.transfer_id == transfer_id,
-            or_(
-                Transfer.sender_id == user_id,
-                Transfer.receiver_id == user_id
-            )
-        ).first()
 
-        if not transfer:
-            raise ValueError("Transfer not found or access denied.")
+def cancel(user: User, transfer_id) -> EvidenceTransfer:
+    transfer, evidence = _load_for_response(transfer_id)
+    if user.id != transfer.initiated_by:
+        raise NotFoundError("Transfer not found.")
+    if transfer.status != "pending":
+        raise ConflictError(f"The transfer is already {transfer.status}.", code="transfer_not_pending")
+    transfer.status, transfer.responded_at, transfer.responded_by = "cancelled", utcnow(), user.id
+    custody_service.record_event(evidence, user.id, "transfer_cancelled", transfer_id=transfer.id,
+                                 hash_info={"sha256": evidence.sha256}, verification={"reason": "cancelled_by_initiator"})
+    audit_service.record("transfer.cancelled", category="custody", actor_id=user.id, resource_type="transfer",
+                         resource_id=transfer.id, case_id=evidence.case_id)
+    db.session.commit()
+    return transfer
 
-        return transfer
+
+def evidence_transfers_query(user: User, evidence_id):
+    evidence = db.session.get(Evidence, evidence_id)
+    if evidence is None:
+        raise NotFoundError("Evidence not found.")
+    case_service.authorize_case(user, evidence.case_id, "custody:read")
+    return EvidenceTransfer.query.filter(EvidenceTransfer.evidence_id == evidence_id).order_by(
+        EvidenceTransfer.created_at.desc())
+
+
+def my_transfers_query(user: User, *, direction: str, status: str | None):
+    query = EvidenceTransfer.query
+    incoming = ((EvidenceTransfer.kind == "push") & (EvidenceTransfer.to_user_id == user.id)) | \
+               ((EvidenceTransfer.kind == "pull") & (EvidenceTransfer.from_user_id == user.id))
+    outgoing = EvidenceTransfer.initiated_by == user.id
+    if direction == "incoming":
+        query = query.filter(incoming)
+    elif direction == "outgoing":
+        query = query.filter(outgoing)
+    else:
+        query = query.filter(incoming | outgoing)
+    if status:
+        query = query.filter(EvidenceTransfer.status == status)
+    return query.order_by(EvidenceTransfer.created_at.desc())

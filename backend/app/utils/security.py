@@ -1,82 +1,112 @@
-import hashlib
-import hmac
-import secrets
-import string
+"""Password hashing, password policy, filename sanitisation and request helpers."""
+from __future__ import annotations
 
-import pyotp
+import re
+import unicodedata
+from datetime import datetime, timezone
+
+from argon2 import PasswordHasher, Type
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
+from flask import current_app, request
+
+from ..errors import ValidationError
+
+PASSWORD_MIN_LENGTH = 12
+PASSWORD_MAX_LENGTH = 128
 
 
-class SecurityUtils:
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
 
-    TOKEN_LENGTH = 32
 
-    @staticmethod
-    def generate_secure_token(length=TOKEN_LENGTH):
-        """Generate a cryptographically secure random token."""
-
-        return secrets.token_urlsafe(length)
-
-    @staticmethod
-    def generate_numeric_otp(length=6):
-        """Generate a secure numeric OTP."""
-
-        return "".join(
-            secrets.choice(string.digits)
-            for _ in range(length)
+def _hasher() -> PasswordHasher:
+    hasher = current_app.extensions.get("tracora_hasher")
+    if hasher is None:
+        cfg = current_app.config
+        hasher = PasswordHasher(
+            time_cost=cfg["ARGON2_TIME_COST"],
+            memory_cost=cfg["ARGON2_MEMORY_COST_KIB"],
+            parallelism=cfg["ARGON2_PARALLELISM"],
+            hash_len=32,
+            salt_len=16,
+            type=Type.ID,
         )
+        current_app.extensions["tracora_hasher"] = hasher
+    return hasher
 
-    @staticmethod
-    def hash_token(token):
-        """Generate SHA-256 hash of a token."""
 
-        if not token:
-            raise ValueError("Token is required.")
+def hash_password(password: str) -> str:
+    return _hasher().hash(password)
 
-        return hashlib.sha256(
-            token.encode("utf-8")
-        ).hexdigest()
 
-    @staticmethod
-    def verify_token(token, stored_hash):
-        """Compare token hash securely."""
+def verify_password(password_hash: str, password: str) -> bool:
+    try:
+        return _hasher().verify(password_hash, password)
+    except (VerifyMismatchError, VerificationError, InvalidHashError):
+        return False
 
-        if not token or not stored_hash:
-            return False
 
-        calculated_hash = SecurityUtils.hash_token(token)
+def password_needs_rehash(password_hash: str) -> bool:
+    try:
+        return _hasher().check_needs_rehash(password_hash)
+    except InvalidHashError:
+        return True
 
-        return hmac.compare_digest(
-            calculated_hash,
-            stored_hash
-        )
 
-    @staticmethod
-    def generate_totp_secret():
-        """Generate a secret for authenticator-based MFA."""
+def dummy_verify(password: str) -> None:
+    """Burn comparable CPU time when the account does not exist (timing-attack mitigation)."""
+    dummy = current_app.extensions.get("tracora_dummy_hash")
+    if dummy is None:
+        dummy = hash_password("tracora-dummy-password-for-timing")
+        current_app.extensions["tracora_dummy_hash"] = dummy
+    verify_password(dummy, password)
 
-        return pyotp.random_base32()
 
-    @staticmethod
-    def generate_totp_uri(secret, email, issuer="TRACORA"):
-        """Generate authenticator provisioning URI."""
+def validate_password_strength(password: str, *, email: str | None = None) -> None:
+    problems = []
+    if not isinstance(password, str) or len(password) < PASSWORD_MIN_LENGTH:
+        problems.append(f"Password must be at least {PASSWORD_MIN_LENGTH} characters long.")
+    elif len(password) > PASSWORD_MAX_LENGTH:
+        problems.append(f"Password must be at most {PASSWORD_MAX_LENGTH} characters long.")
+    else:
+        if not re.search(r"[a-z]", password):
+            problems.append("Password must contain a lowercase letter.")
+        if not re.search(r"[A-Z]", password):
+            problems.append("Password must contain an uppercase letter.")
+        if not re.search(r"\d", password):
+            problems.append("Password must contain a digit.")
+        if not re.search(r"[^A-Za-z0-9]", password):
+            problems.append("Password must contain a special character.")
+        if email and email.split("@")[0].lower() in password.lower() and len(email.split("@")[0]) >= 4:
+            problems.append("Password must not contain your email name.")
+        if len(set(password)) < 5:
+            problems.append("Password is too repetitive.")
+    if problems:
+        raise ValidationError("Password does not meet the security policy.", details={"password": problems})
 
-        totp = pyotp.TOTP(secret)
 
-        return totp.provisioning_uri(
-            name=email,
-            issuer_name=issuer
-        )
+def sanitize_filename(filename: str, max_length: int = 120) -> str:
+    """Return a filesystem/storage-safe name: ASCII, no path parts, no leading dots."""
+    if not isinstance(filename, str) or "\x00" in filename:
+        raise ValidationError("Invalid filename.", details={"file": "Filename contains illegal characters."})
+    name = filename.replace("\\", "/").split("/")[-1]
+    name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii")
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._-")
+    if not name:
+        raise ValidationError("Invalid filename.", details={"file": "Filename is empty after sanitisation."})
+    stem, dot, ext = name.rpartition(".")
+    if not dot:
+        stem, ext = name, ""
+    stem = re.sub(r"\.+", "_", stem)[: max_length - len(ext) - 1] or "file"
+    return f"{stem}.{ext.lower()}" if ext else stem
 
-    @staticmethod
-    def verify_totp(secret, otp):
-        """Verify TOTP with a one-step time window."""
 
-        if not secret or not otp:
-            return False
+def get_client_ip() -> str | None:
+    if not request:
+        return None
+    return (request.remote_addr or "")[:64] or None
 
-        totp = pyotp.TOTP(secret)
 
-        return totp.verify(
-            str(otp),
-            valid_window=1
-        )
+def get_user_agent() -> str | None:
+    ua = request.headers.get("User-Agent") if request else None
+    return ua[:255] if ua else None

@@ -1,0 +1,90 @@
+# Render blueprint for the TRACORA backend. Secrets are NOT stored here: create them in the Render
+# dashboard (or an environment group) using `python scripts/generate_keys.py`.
+services:
+  - type: web
+    name: tracora-backend
+    runtime: python
+    plan: starter
+    rootDir: backend
+    buildCommand: pip install --no-cache-dir -r requirements.txt
+    # Migrations run before the new version receives traffic.
+    preDeployCommand: flask --app wsgi db upgrade && flask --app wsgi seed-rbac
+    startCommand: gunicorn -c gunicorn.conf.py wsgi:app
+    healthCheckPath: /api/health
+    autoDeploy: false
+    envVars:
+      - key: TRACORA_ENV
+        value: production
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: TRUSTED_PROXY_COUNT
+        value: "1"
+      - key: FORWARDED_ALLOW_IPS
+        value: "*"          # Render terminates TLS in front of the service
+      - key: STORAGE_BACKEND
+        value: supabase
+      - key: SUPABASE_BUCKET
+        value: evidence-vault
+      - key: HSTS_ENABLED
+        value: "true"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: tracora-db
+          property: connectionString
+      - key: SECRET_KEY
+        sync: false
+      - key: JWT_SECRET_KEY
+        sync: false
+      - key: RECOVERY_CODE_PEPPER
+        sync: false
+      - key: MFA_ENCRYPTION_KEYS
+        sync: false
+      - key: AUDIT_SIGNING_KEYS
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: FRONTEND_URL
+        sync: false
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_USERNAME
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
+      - key: RATELIMIT_STORAGE_URI
+        sync: false         # e.g. a Render Key Value (Redis) URL
+
+  # Hourly signed audit checkpoints.
+  - type: cron
+    name: tracora-audit-checkpoint
+    runtime: python
+    plan: starter
+    rootDir: backend
+    schedule: "0 * * * *"
+    buildCommand: pip install --no-cache-dir -r requirements.txt
+    startCommand: flask --app wsgi audit-checkpoint && flask --app wsgi audit-verify
+    envVars:
+      - fromGroup: tracora-secrets   # same secrets as the web service
+
+  # Daily clean-up of abandoned vault objects and expired tokens.
+  - type: cron
+    name: tracora-housekeeping
+    runtime: python
+    plan: starter
+    rootDir: backend
+    schedule: "30 3 * * *"
+    buildCommand: pip install --no-cache-dir -r requirements.txt
+    startCommand: flask --app wsgi cleanup-orphans && flask --app wsgi purge-expired
+    envVars:
+      - fromGroup: tracora-secrets
+
+databases:
+  - name: tracora-db
+    plan: basic-256mb
+    databaseName: tracora
+    user: tracora_owner
+    postgresMajorVersion: "16"

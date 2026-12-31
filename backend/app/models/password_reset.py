@@ -1,53 +1,17 @@
-from datetime import datetime, timezone
+"""Password reset tokens (stored hashed, single use, short lived)."""
+from __future__ import annotations
 
-from app.extensions import db
+from ..extensions import db
+from .base import ts_col, uuid_fk, uuid_pk
 
 
 class PasswordReset(db.Model):
-
     __tablename__ = "password_resets"
 
-    reset_id = db.Column(
-        db.Integer,
-        primary_key=True,
-        autoincrement=True
-    )
-
-    user_id = db.Column(
-        db.Integer,
-        db.ForeignKey("users.user_id"),
-        nullable=False,
-        index=True
-    )
-
-    token_hash = db.Column(
-        db.String(64),
-        nullable=False,
-        unique=True,
-        index=True
-    )
-
-    expires_at = db.Column(
-        db.DateTime(timezone=True),
-        nullable=False
-    )
-
-    is_used = db.Column(
-        db.Boolean,
-        nullable=False,
-        default=False
-    )
-
-    created_at = db.Column(
-        db.DateTime(timezone=True),
-        nullable=False,
-        default=lambda: datetime.now(timezone.utc)
-    )
-
-    used_at = db.Column(
-        db.DateTime(timezone=True),
-        nullable=True
-    )
-
-    def __repr__(self):
-        return f"<PasswordReset user={self.user_id}>"
+    id = uuid_pk()
+    user_id = uuid_fk("users.id", ondelete="CASCADE")
+    token_hash = db.Column(db.String(64), nullable=False, unique=True)
+    expires_at = ts_col(default=False)
+    used_at = ts_col(nullable=True, default=False)
+    requested_ip = db.Column(db.String(64), nullable=True)
+    created_at = ts_col()

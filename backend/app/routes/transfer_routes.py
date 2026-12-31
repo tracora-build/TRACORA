@@ -1,101 +1,65 @@
-from flask import Blueprint, request, jsonify
-from flask_jwt_extended import jwt_required, get_jwt_identity
+"""Evidence custody transfers."""
+from __future__ import annotations
 
-from app.services.transfer_service import TransferService
+from flask import Blueprint
 
-transfer_bp = Blueprint(
-    "transfers",
-    __name__,
-    url_prefix="/api/transfers"
-)
+from ..models.evidence_transfer import TRANSFER_STATUSES
+from ..services import transfer_service as svc
+from ..utils.auth import auth_required, current_user
+from ..utils.responses import created, paginate, success
+from ..utils.validation import F, json_body, query_args
 
-
-def serialize_transfer(t):
-    return {
-        "transfer_id": t.transfer_id,
-        "evidence_id": t.evidence_id,
-        "case_id": t.case_id,
-        "sender_id": t.sender_id,
-        "receiver_id": t.receiver_id,
-        "original_hash": t.original_hash,
-        "received_hash": t.received_hash,
-        "transfer_status": t.transfer_status,
-        "receipt_verified": t.receipt_verified,
-        "notes": t.notes
-    }
+bp = Blueprint("transfers", __name__)
 
 
-@transfer_bp.route("/", methods=["POST"])
-@jwt_required()
-def initiate_transfer():
-    try:
-        data = request.get_json(silent=True) or {}
-
-        transfer = TransferService.initiate_transfer(
-            int(data["evidence_id"]),
-            int(get_jwt_identity()),
-            int(data["receiver_id"]),
-            data.get("notes")
-        )
-
-        return jsonify({
-            "status": "success",
-            "transfer": serialize_transfer(transfer)
-        }), 201
-
-    except (ValueError, KeyError, TypeError) as error:
-        return jsonify({"status": "error", "message": str(error)}), 400
-
-    except Exception:
-        return jsonify({
-            "status": "error",
-            "message": "Transfer initiation failed"
-        }), 500
+@bp.post("/evidence/<uuid:evidence_id>/transfers")
+@auth_required()
+def offer(evidence_id):
+    data = json_body({"to_user_id": F("uuid", required=True), "reason": F(required=True, min_len=3, max_len=1000)})
+    transfer = svc.create_transfer(current_user(), evidence_id, kind="push", to_user_id=data["to_user_id"],
+                                   reason=data["reason"])
+    return created(transfer.to_dict(), "Transfer initiated; awaiting the recipient's acceptance.")
 
 
-@transfer_bp.route("/<int:transfer_id>/verify", methods=["POST"])
-@jwt_required()
-def verify_transfer_receipt(transfer_id):
-    try:
-        transfer = TransferService.verify_receipt(
-            transfer_id,
-            int(get_jwt_identity())
-        )
-
-        return jsonify({
-            "status": "success",
-            "transfer": serialize_transfer(transfer)
-        }), 200
-
-    except ValueError as error:
-        return jsonify({"status": "error", "message": str(error)}), 400
-
-    except Exception:
-        return jsonify({
-            "status": "error",
-            "message": "Receipt verification failed"
-        }), 500
+@bp.post("/evidence/<uuid:evidence_id>/transfer-requests")
+@auth_required()
+def request_custody(evidence_id):
+    data = json_body({"reason": F(required=True, min_len=3, max_len=1000)})
+    transfer = svc.create_transfer(current_user(), evidence_id, kind="pull", to_user_id=None, reason=data["reason"])
+    return created(transfer.to_dict(), "Transfer requested; awaiting the custodian's decision.")
 
 
-@transfer_bp.route("/<int:transfer_id>", methods=["GET"])
-@jwt_required()
-def get_transfer(transfer_id):
-    try:
-        transfer = TransferService.get_transfer(
-            transfer_id,
-            int(get_jwt_identity())
-        )
+@bp.get("/evidence/<uuid:evidence_id>/transfers")
+@auth_required()
+def history(evidence_id):
+    return success(paginate(svc.evidence_transfers_query(current_user(), evidence_id), lambda t: t.to_dict()))
 
-        return jsonify({
-            "status": "success",
-            "transfer": serialize_transfer(transfer)
-        }), 200
 
-    except ValueError as error:
-        return jsonify({"status": "error", "message": str(error)}), 404
+@bp.get("/transfers")
+@auth_required()
+def mine():
+    args = query_args({"direction": F(choices=("incoming", "outgoing", "all")), "status": F(choices=TRANSFER_STATUSES)})
+    query = svc.my_transfers_query(current_user(), direction=args.get("direction", "all"), status=args.get("status"))
+    return success(paginate(query, lambda t: t.to_dict()))
 
-    except Exception:
-        return jsonify({
-            "status": "error",
-            "message": "Unable to retrieve transfer"
-        }), 500
+
+@bp.post("/transfers/<uuid:transfer_id>/accept")
+@auth_required()
+def accept(transfer_id):
+    data = json_body({"note": F(max_len=1000, nullable=True)}, allow_empty=True)
+    return success(svc.respond(current_user(), transfer_id, accept=True, note=data.get("note")).to_dict(),
+                   "Transfer accepted; custody updated.")
+
+
+@bp.post("/transfers/<uuid:transfer_id>/reject")
+@auth_required()
+def reject(transfer_id):
+    data = json_body({"note": F(max_len=1000, nullable=True)}, allow_empty=True)
+    return success(svc.respond(current_user(), transfer_id, accept=False, note=data.get("note")).to_dict(),
+                   "Transfer rejected.")
+
+
+@bp.post("/transfers/<uuid:transfer_id>/cancel")
+@auth_required()
+def cancel(transfer_id):
+    return success(svc.cancel(current_user(), transfer_id).to_dict(), "Transfer cancelled.")

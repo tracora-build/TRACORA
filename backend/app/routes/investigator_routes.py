@@ -1,85 +1,64 @@
-from flask import Blueprint, request, jsonify
-from flask_jwt_extended import jwt_required, get_jwt_identity
+"""Investigator profiles (/api/v1/investigators/*)."""
+from __future__ import annotations
 
-from app.services.investigator_service import InvestigatorService
+from flask import Blueprint
 
-investigator_bp = Blueprint(
-    "investigator",
-    __name__,
-    url_prefix="/api/investigators"
-)
+from ..models.investigator_profile import CLEARANCE_LEVELS
+from ..services import investigator_service as svc
+from ..utils.auth import auth_required, current_user
+from ..utils.responses import paginate, success
+from ..utils.validation import F, json_body, query_args
 
+bp = Blueprint("investigators", __name__)
 
-@investigator_bp.route("/search", methods=["GET"])
-@jwt_required()
-def search_investigators():
-    search_term = request.args.get("q", "")
-
-    try:
-        investigators = InvestigatorService.search_investigators(
-            search_term
-        )
-
-        return jsonify({
-            "status": "success",
-            "investigators": investigators
-        }), 200
-
-    except Exception:
-        return jsonify({
-            "status": "error",
-            "message": "Unable to search investigators."
-        }), 500
+SELF_SCHEMA = {
+    "department": F(max_len=120, nullable=True), "specialization": F(max_len=120, nullable=True),
+    "phone": F(max_len=40, nullable=True, pattern=r"^[0-9+()\-\s]*$"), "bio": F(max_len=2000, nullable=True),
+    "is_available": F("bool"),
+}
+MANAGE_SCHEMA = {
+    "badge_number": F(max_len=40, nullable=True, pattern=r"^[A-Za-z0-9\-_/]+$"),
+    "clearance_level": F(choices=CLEARANCE_LEVELS),
+}
 
 
-@investigator_bp.route("/<int:user_id>", methods=["GET"])
-@jwt_required()
-def get_investigator(user_id):
-    try:
-        investigator = InvestigatorService.get_investigator(user_id)
-
-        if not investigator:
-            return jsonify({
-                "status": "error",
-                "message": "Investigator not found."
-            }), 404
-
-        return jsonify({
-            "status": "success",
-            "investigator": investigator
-        }), 200
-
-    except Exception:
-        return jsonify({
-            "status": "error",
-            "message": "Unable to retrieve investigator."
-        }), 500
+@bp.get("/investigators")
+@auth_required("investigators:read")
+def search():
+    args = query_args({"q": F(max_len=100), "department": F(max_len=120), "specialization": F(max_len=120),
+                       "available": F("bool")})
+    query = svc.search_query(q=args.get("q"), department=args.get("department"),
+                             specialization=args.get("specialization"), available=args.get("available"))
+    return success(paginate(query, lambda p: p.to_dict()))
 
 
-@investigator_bp.route("/deactivate", methods=["POST"])
-@jwt_required()
-def deactivate_investigator():
-    requesting_user_id = int(get_jwt_identity())
+@bp.get("/investigators/me")
+@auth_required()
+def my_profile():
+    return success(svc.get_profile(current_user().id).to_dict())
 
-    try:
-        success = InvestigatorService.deactivate_investigator(
-            requesting_user_id,
-            requesting_user_id
-        )
 
-        if not success:
-            return jsonify({
-                "status": "error",
-                "message": "Investigator not found."
-            }), 404
+@bp.put("/investigators/me")
+@auth_required("investigators:read")
+def put_my_profile():
+    data = json_body(SELF_SCHEMA, partial=True)
+    return success(svc.upsert_own_profile(current_user(), data).to_dict(), "Profile saved.")
 
-        return jsonify({
-            "status": "success",
-            "message": "Your account has been deactivated."
-        }), 200
 
-    except Exception:
-        return jsonify({
-            "status": "error",
-            "message": "Unable to deactivate account."
-        }), 500
+@bp.get("/investigators/<uuid:user_id>")
+@auth_required("investigators:read")
+def get_profile(user_id):
+    return success(svc.get_profile(user_id).to_dict())
+
+
+@bp.patch("/investigators/<uuid:user_id>")
+@auth_required("investigators:manage")
+def manage_profile(user_id):
+    data = json_body(MANAGE_SCHEMA, partial=True)
+    return success(svc.manage_profile(current_user(), user_id, data).to_dict(), "Profile updated.")
+
+
+@bp.get("/investigators/<uuid:user_id>/assignments")
+@auth_required("investigators:read")
+def assignments(user_id):
+    return success({"items": svc.assignments(current_user(), user_id)})

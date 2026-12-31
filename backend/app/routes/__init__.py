@@ -1,8 +1,14 @@
-from app.routes.evidence_routes import evidence_bp
-from app.routes.sharing_routes import sharing_bp
-from app.routes.transfer_routes import transfer_bp
-from app.routes.version_routes import version_bp
-from app.routes.retention_routes import retention_bp
-from app.routes.audit_routes import audit_bp
-from app.routes.relationship_routes import relationship_bp
-from app.routes.report_routes import report_bp
+"""Blueprint registry. All blueprints are mounted under ``/api/v1``."""
+from flask import Flask
+
+from . import (acquisition_routes, audit_routes, auth_routes, case_routes, custody_routes, dashboard_routes,
+               evidence_routes, investigator_routes, mfa_routes, report_routes, transfer_routes, user_routes)
+
+API_PREFIX = "/api/v1"
+
+
+def register_blueprints(app: Flask) -> None:
+    for module in (auth_routes, mfa_routes, user_routes, investigator_routes, case_routes, evidence_routes,
+                   acquisition_routes, custody_routes, transfer_routes, audit_routes, report_routes,
+                   dashboard_routes):
+        app.register_blueprint(module.bp, url_prefix=API_PREFIX)
