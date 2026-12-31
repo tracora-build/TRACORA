@@ -20,6 +20,30 @@ def test_security_headers_and_request_id(api):
     assert "script" not in bad.headers["X-Request-ID"] and len(bad.headers["X-Request-ID"]) == 32
 
 
+@pytest.mark.parametrize("path", ["/api/health", "/api/v1/health"])
+def test_health_endpoint_reports_database_status(api, path):
+    r = api.client.get(path)
+    assert r.status_code == 200
+    assert r.get_json()["status"] == "success"
+    assert r.get_json()["data"] == {
+        "service": "tracora-backend",
+        "database": "ok",
+    }
+
+
+@pytest.mark.parametrize("path", ["/api/health", "/api/v1/health"])
+def test_health_endpoint_reports_database_failure(api, path, monkeypatch):
+    from app.extensions import db
+
+    def fail(_statement):
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(db.session, "execute", fail)
+    r = api.client.get(path)
+    assert r.status_code == 503
+    assert r.get_json()["code"] == "service_unavailable"
+
+
 def test_deny_by_default_for_undeclared_routes(app):
     from app import create_app
     from app.utils.auth import public

@@ -183,7 +183,8 @@ Only one `pending` transfer per evidence item can exist; concurrent attempts yie
 | `GET /cases/{case_id}/report.pdf` | `reports:generate` + `report:generate` | `?verify=true|false`. Returns the PDF; seal in headers `X-Report-Id, X-Report-Content-SHA256, X-Report-Signature, X-Report-Signature-Key-Id`. |
 | `POST /reports/verify` | `reports:generate` | Body `content_sha256, key_id, signature` → `{valid}`. |
 | `GET /dashboard` | bearer | Permission-scoped statistics (`cases, evidence, investigator_activity, recent_activities, investigation_summaries, security_events, pending`). |
-| `GET /api/health` | public | `{database: "ok"}` or `503`. |
+| `GET /health` | public | `{database: "ok"}` or `503`; available at `/api/health` and `/api/v1/health`. |
+| `GET /api/health` | public | Alias for the public health check; `{database: "ok"}` or `503`. |
 
 ## React integration notes
 

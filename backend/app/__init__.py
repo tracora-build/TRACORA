@@ -68,6 +68,7 @@ def create_app(config_name: str | None = None) -> Flask:
     register_blueprints(app)
 
     @app.get("/api/health")
+    @app.get("/api/v1/health")
     @public
     def health():
         from .utils.responses import success
