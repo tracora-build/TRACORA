@@ -144,7 +144,8 @@ def test_jwt_forgery_attempts_rejected(api, app, investigator):
 def test_production_config_validation(monkeypatch):
     from app.config import ConfigError, get_config
     for name in ("SECRET_KEY", "JWT_SECRET_KEY", "DATABASE_URL", "MFA_ENCRYPTION_KEYS", "AUDIT_SIGNING_KEYS",
-                 "SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "CORS_ORIGINS", "SMTP_HOST", "EMAIL_BACKEND"):
+                 "SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "CORS_ORIGINS", "FRONTEND_URL", "SMTP_HOST",
+                 "EMAIL_BACKEND"):
         monkeypatch.delenv(name, raising=False)
     with pytest.raises(ConfigError) as exc:
         get_config("production")
@@ -161,6 +162,7 @@ def test_production_config_validation(monkeypatch):
     monkeypatch.setenv("SUPABASE_URL", "https://proj.supabase.co")
     monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "service-key")
     monkeypatch.setenv("CORS_ORIGINS", "https://app.example.com")
+    monkeypatch.setenv("FRONTEND_URL", "https://app.example.com")
     monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
     cfg = get_config("production")
     assert cfg.ENV_NAME == "production" and cfg.STORAGE_BACKEND == "supabase" and cfg.HSTS_ENABLED

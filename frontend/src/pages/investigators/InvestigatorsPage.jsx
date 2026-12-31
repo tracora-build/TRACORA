@@ -22,7 +22,7 @@ export default function InvestigatorsPage() {
     <>
       <PageHeader eyebrow="Team" title="Investigators" subtitle="Investigator directory as exposed by the backend." />
       <Panel flush>{loading ? <Loading rows={5} /> : error ? <ErrorState error={error} onRetry={reload} /> :
-        <DataTable columns={cols} rows={rows} onRowClick={(u) => nav(`/investigators/${u.id}`)} filterPlaceholder="Filter by name, email, role…" caption="Investigators" empty={<EmptyState icon="bi-people" title="No investigators" />} />}</Panel>
+        <DataTable columns={cols} rows={rows} onRowClick={(u) => nav(`/investigators/${u.user_id || u.id}`)} filterPlaceholder="Filter by name, email, role…" caption="Investigators" empty={<EmptyState icon="bi-people" title="No investigators" />} />}</Panel>
     </>
   );
 }

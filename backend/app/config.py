@@ -239,6 +239,15 @@ class ProductionConfig(BaseConfig):
 
     def validate(self) -> None:
         problems: list[str] = []
+        database_url = os.getenv("DATABASE_URL", "")
+        if not database_url:
+            problems.append("DATABASE_URL must be set.")
+        else:
+            parsed = urlparse(database_url)
+            if parsed.scheme not in ("postgresql", "postgresql+psycopg2", "postgres"):
+                problems.append("DATABASE_URL must point to PostgreSQL.")
+            if parsed.hostname in ("127.0.0.1", "localhost", "::1"):
+                problems.append("Production DATABASE_URL must not use a local PostgreSQL host.")
         for name in ("SECRET_KEY", "JWT_SECRET_KEY"):
             value = getattr(self, name)
             if name in self.EPHEMERAL_SECRETS or len(value) < 32:
@@ -263,6 +272,17 @@ class ProductionConfig(BaseConfig):
             problems.append("SUPABASE_URL (https) and SUPABASE_SERVICE_ROLE_KEY must be set.")
         if not self.CORS_ORIGINS or "*" in self.CORS_ORIGINS:
             problems.append("CORS_ORIGINS must list explicit origins (no wildcard).")
+        else:
+            for origin in self.CORS_ORIGINS:
+                if not origin.startswith("https://"):
+                    problems.append("CORS_ORIGINS must contain only HTTPS origins in production.")
+        frontend_url = os.getenv("FRONTEND_URL", "").rstrip("/")
+        if not frontend_url:
+            problems.append("FRONTEND_URL must be set.")
+        elif not frontend_url.startswith("https://"):
+            problems.append("FRONTEND_URL must use HTTPS in production.")
+        elif frontend_url not in self.CORS_ORIGINS:
+            problems.append("FRONTEND_URL must be included in CORS_ORIGINS.")
         if self.EMAIL_BACKEND == "memory":
             problems.append("EMAIL_BACKEND 'memory' is not allowed in production.")
         if self.EMAIL_BACKEND == "smtp" and not self.SMTP_HOST:

@@ -94,22 +94,19 @@ function RecoveryCodes({ codes, onDone }) {
 }
 
 function Mfa() {
-  const { user, refreshUser } = useAuth();
+  const { user, refreshUser, stepUp } = useAuth();
   const enabled = typeof user?.mfa_enabled === "boolean" ? user.mfa_enabled : undefined;
   const [setup, setSetup] = useState(null); const [qr, setQr] = useState(null);
   const [code, setCode] = useState(""); const [busy, setBusy] = useState(false); const [error, setError] = useState(null);
   const [codes, setCodes] = useState(null);
-  const [dlg, setDlg] = useState(null); // 'disable' | 'recovery'
+  const [dlg, setDlg] = useState(null); // 'setup' | 'disable' | 'recovery'
   const [pw, setPw] = useState(""); const [dcode, setDcode] = useState(""); const [dErr, setDErr] = useState(null); const [dBusy, setDBusy] = useState(false);
 
   const begin = async () => {
-    setBusy(true); setError(null);
-    try {
-      const d = (await call(EP.mfa.setup)).data; const s = d?.data || d;
-      const uri = f(s, "provisioning_uri", "otpauth_uri", "otpauth_url", "uri", "qr_uri");
-      setSetup(s);
-      setQr(uri ? await QRCode.toDataURL(uri, { margin: 1, width: 220 }) : asDataUri(f(s, "qr_code", "qr_code_base64", "qr", "qrcode")));
-    } catch (err) { setError(err); } finally { setBusy(false); }
+    setDlg("setup");
+    setPw("");
+    setDcode("");
+    setDErr(null);
   };
   const activate = async (e) => {
     e.preventDefault();
@@ -126,10 +123,21 @@ function Mfa() {
   const confirmDialog = async (e) => {
     e.preventDefault(); setDBusy(true); setDErr(null);
     try {
-      const data = { code: dcode.trim(), ...(dlg === "disable" && { password: pw }) };
-      const d = (await call(dlg === "disable" ? EP.mfa.disable : EP.mfa.recoveryCodes, { data })).data; const s = d?.data || d;
+      if (!pw) throw new Error("Enter your current password.");
+      await stepUp(pw, dcode, false);
+
+      if (dlg === "setup") {
+        const d = (await call(EP.mfa.setup)).data;
+        const s = d?.data || d;
+        const uri = f(s, "provisioning_uri", "otpauth_uri", "otpauth_url", "uri", "qr_uri");
+        setSetup(s);
+        setQr(uri ? await QRCode.toDataURL(uri, { margin: 1, width: 220 }) : asDataUri(f(s, "qr_code", "qr_code_base64", "qr", "qrcode")));
+      } else {
+        const d = (await call(dlg === "disable" ? EP.mfa.disable : EP.mfa.recoveryCodes)).data;
+        const s = d?.data || d;
       if (dlg === "disable") { notify.success("MFA disabled."); await refreshUser(); }
       else { const rc = f(s, "recovery_codes", "backup_codes"); if (Array.isArray(rc)) setCodes(rc); else notify.info("Server responded without codes."); }
+      }
       setDlg(null); setPw(""); setDcode("");
     } catch (err) { setDErr(err); } finally { setDBusy(false); }
   };
@@ -167,12 +175,12 @@ function Mfa() {
         </Panel>
       </div>
       <div className="col-lg-5"><Panel title="About recovery codes"><p className="small text-muted-tc mb-0">Recovery codes let you sign in if you lose your authenticator. They are issued by the backend when MFA is enabled and can be used once each. TRACORA never stores them in the browser.</p></Panel></div>
-      <Modal open={!!dlg} onClose={() => setDlg(null)} title={dlg === "disable" ? "Disable two-factor authentication" : "Regenerate recovery codes"}
+      <Modal open={!!dlg} onClose={() => setDlg(null)} title={dlg === "setup" ? "Confirm MFA setup" : dlg === "disable" ? "Disable two-factor authentication" : "Regenerate recovery codes"}
         footer={<><button className="btn btn-ghost" onClick={() => setDlg(null)}>Cancel</button><button form="mfa-dlg" className={`btn ${dlg === "disable" ? "btn-danger-soft" : "btn-primary"}`} disabled={dBusy}>{dBusy ? "Working…" : "Confirm"}</button></>}>
         <form id="mfa-dlg" onSubmit={confirmDialog}>
           <FormAlert error={dErr} />
-          {dlg === "disable" && <PasswordField label="Current password" name="pw" value={pw} onChange={(e) => setPw(e.target.value)} />}
-          <Field label="Authenticator code" value={dcode} onChange={(e) => setDcode(e.target.value)} inputMode="numeric" autoComplete="one-time-code" required />
+          <PasswordField label="Current password" name="pw" value={pw} onChange={(e) => setPw(e.target.value)} />
+          {dlg !== "setup" && <Field label="Authenticator code" value={dcode} onChange={(e) => setDcode(e.target.value)} inputMode="numeric" autoComplete="one-time-code" required />}
         </form>
       </Modal>
     </div>

@@ -32,7 +32,16 @@ export default function EvidenceDetailPage() {
   };
   const download = async () => {
     setDlBusy(true);
-    try { const res = await call(EP.evidence.download(id), { config: { responseType: "blob", timeout: 0 } }); const n = saveBlob(res, evName(ev)); notify.success(`Downloaded ${n}`); setConfirmDl(false); setCustodyKey((k) => k + 1); }
+    try {
+      const res = await call(EP.evidence.download(id));
+      const payload = res.data?.data || res.data;
+      const url = payload?.download_url || payload?.url || payload?.signed_url;
+      if (!url) throw new Error("The backend did not return a signed download URL.");
+      window.open(url, "_blank", "noopener,noreferrer");
+      notify.success("Signed download opened.");
+      setConfirmDl(false);
+      setCustodyKey((k) => k + 1);
+    }
     catch (e) { notify.error(e.message); } finally { setDlBusy(false); }
   };
 

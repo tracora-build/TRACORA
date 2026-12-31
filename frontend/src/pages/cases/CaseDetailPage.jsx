@@ -50,7 +50,7 @@ export default function CaseDetailPage() {
 }
 
 function CaseEvidence({ caseId }) {
-  const { data, loading, error, reload } = useFetch(() => call(EP.evidence.list, { params: { case_id: caseId } }), [caseId]);
+  const { data, loading, error, reload } = useFetch(() => call(EP.evidence.list(caseId)), [caseId]);
   return <Panel flush>{loading ? <Loading rows={3} /> : error ? <ErrorState error={error} onRetry={reload} /> : <EvidenceTable rows={asList(data, "evidence")} caseId={caseId} />}</Panel>;
 }
 
@@ -81,14 +81,16 @@ function Members({ caseId }) {
 
 function Invitations({ caseId }) {
   const { data, loading, error, reload } = useFetch(() => call(EP.cases.invitations(caseId)), [caseId]);
-  const [email, setEmail] = useState(""); const [role, setRole] = useState("");
+  const investigators = useFetch(() => call(EP.investigators.list, { params: { per_page: 100 } }), []);
+  const people = asList(investigators.data, "investigators", "users");
+  const [userId, setUserId] = useState(""); const [role, setRole] = useState("investigator");
   const [err, setErr] = useState(""); const [apiErr, setApiErr] = useState(null); const [busy, setBusy] = useState(false);
 
   const invite = async (e) => {
     e.preventDefault();
-    if (!isEmail(email)) { setErr("Enter a valid email address."); return; }
+    if (!userId) { setErr("Select an investigator."); return; }
     setErr(""); setApiErr(null); setBusy(true);
-    try { await call(EP.cases.invite(caseId), { data: { email: email.trim(), ...(role.trim() && { role: role.trim() }) } }); notify.success("Invitation submitted."); setEmail(""); setRole(""); reload(); }
+    try { await call(EP.cases.invite(caseId), { data: { user_id: userId, role } }); notify.success("Invitation submitted."); setUserId(""); setRole("investigator"); reload(); }
     catch (e2) { setApiErr(e2); } finally { setBusy(false); }
   };
   const rows = asList(data, "invitations");
@@ -96,8 +98,13 @@ function Invitations({ caseId }) {
     <div className="row g-3">
       <div className="col-lg-5"><Panel title="Invite an investigator">
         <form onSubmit={invite} noValidate><FormAlert error={apiErr} />
-          <Field label="Email" type="email" value={email} onChange={(e) => setEmail(e.target.value)} error={err || fieldError(apiErr, "email")} required />
-          <Field label="Case role" value={role} onChange={(e) => setRole(e.target.value)} hint="Optional — must match a role the backend defines." error={fieldError(apiErr, "role")} />
+          <Field as="select" label="Investigator" value={userId} onChange={(e) => setUserId(e.target.value)} error={err || fieldError(apiErr, "user_id")} disabled={investigators.loading}>
+            <option value="">{investigators.loading ? "Loading investigators…" : "Select an investigator…"}</option>
+            {people.map((p) => <option key={p.user_id || p.id} value={p.user_id || p.id}>{displayName(p)}{p.email ? ` — ${p.email}` : ""}</option>)}
+          </Field>
+          <Field as="select" label="Case role" value={role} onChange={(e) => setRole(e.target.value)} error={fieldError(apiErr, "role")}>
+            <option value="lead">Lead</option><option value="investigator">Investigator</option><option value="reviewer">Reviewer</option><option value="observer">Observer</option>
+          </Field>
           <button className="btn btn-primary" disabled={busy}>{busy ? "Sending…" : "Send invitation"}</button></form>
       </Panel></div>
       <div className="col-lg-7"><Panel title="Invitations" flush>

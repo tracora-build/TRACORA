@@ -91,7 +91,7 @@ export function ResetPasswordPage() {
     setLocal(errs); setError(null);
     if (Object.keys(errs).length) return;
     setBusy(true);
-    try { await call(EP.auth.resetPassword, { data: { token: token.trim(), password: pw } }); setDone(true); }
+    try { await call(EP.auth.resetPassword, { data: { token: token.trim(), new_password: pw } }); setDone(true); }
     catch (er) { setError(er); } finally { setBusy(false); }
   };
 

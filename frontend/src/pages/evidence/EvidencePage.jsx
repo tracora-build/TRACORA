@@ -11,7 +11,18 @@ import { asList, pageMeta } from "../../utils/helpers.js";
 
 export default function EvidencePage() {
   const [page, setPage] = useState(1);
-  const { data, loading, error, reload } = useFetch(() => call(EP.evidence.list, { params: { page } }), [page]);
+  const { data, loading, error, reload } = useFetch(async () => {
+    const caseRes = await call(EP.cases.list, { params: { per_page: 100 } });
+    const envelope = caseRes.data?.data || caseRes.data;
+    const cases = asList(envelope, "cases");
+    const evidenceResponses = await Promise.all(cases.map((c) =>
+      call(EP.evidence.list(c.id), { params: { page } }).catch(() => null)));
+    const rows = evidenceResponses.flatMap((res) => {
+      if (!res) return [];
+      return asList(res.data?.data || res.data, "evidence", "evidence_items");
+    });
+    return { data: { items: rows, pagination: { page, per_page: 100, total: rows.length, pages: 1 } } };
+  }, [page]);
   const rows = asList(data, "evidence", "evidence_items");
   const meta = pageMeta(data);
   return (

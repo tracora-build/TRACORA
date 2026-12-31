@@ -53,7 +53,13 @@ function Transfers() {
 
 function ChainLookup({ initial }) {
   const [sel, setSel] = useState(initial);
-  const ev = useFetch(() => call(EP.evidence.list, { params: { per_page: 100 } }));
+  const ev = useFetch(async () => {
+    const caseRes = await call(EP.cases.list, { params: { per_page: 100 } });
+    const cases = asList(caseRes.data?.data || caseRes.data, "cases");
+    const results = await Promise.all(cases.map((c) => call(EP.evidence.list(c.id), { params: { per_page: 100 } }).catch(() => null)));
+    const evidence = results.flatMap((res) => res ? asList(res.data?.data || res.data, "evidence", "evidence_items") : []);
+    return { data: { items: evidence } };
+  });
   const list = asList(ev.data, "evidence", "evidence_items");
   const [manual, setManual] = useState("");
   const target = sel || "";

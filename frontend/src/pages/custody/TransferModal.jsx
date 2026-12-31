@@ -25,7 +25,7 @@ export default function TransferModal({ open, onClose, evidenceId, onDone }) {
     if (Object.keys(errs).length) return;
     setBusy(true);
     try {
-      await call(EP.transfers.create, { data: { evidence_id: evidenceId, to_user_id: to, reason: reason.trim() } });
+      await call(EP.transfers.create(evidenceId), { data: { to_user_id: to, reason: reason.trim() } });
       notify.success("Transfer request submitted."); onDone?.();
     } catch (err) { setError(err); } finally { setBusy(false); }
   };
@@ -39,7 +39,7 @@ export default function TransferModal({ open, onClose, evidenceId, onDone }) {
         {inv.error ? <Field label="Recipient user ID" value={to} onChange={(e) => setTo(e.target.value)} error={local.to} hint="Investigator list unavailable — enter the ID manually." />
           : <Field as="select" label="Receiving investigator" value={to} onChange={(e) => setTo(e.target.value)} error={local.to || fieldError(error, "to_user_id")} disabled={inv.loading} required>
             <option value="">{inv.loading ? "Loading…" : "Select an investigator…"}</option>
-            {people.map((p) => <option key={p.id} value={p.id}>{displayName(p)}{f(p, "email") ? ` — ${p.email}` : ""}</option>)}
+            {people.map((p) => <option key={p.user_id || p.id} value={p.user_id || p.id}>{displayName(p)}{f(p, "email") ? ` — ${p.email}` : ""}</option>)}
           </Field>}
         <Field as="textarea" rows={3} label="Reason for transfer" value={reason} onChange={(e) => setReason(e.target.value)} error={local.reason || fieldError(error, "reason")} required />
       </form>

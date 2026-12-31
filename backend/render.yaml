@@ -69,6 +69,18 @@ services:
     startCommand: flask --app wsgi audit-checkpoint && flask --app wsgi audit-verify
     envVars:
       - fromGroup: tracora-secrets   # same secrets as the web service
+      - key: TRACORA_ENV
+        value: production
+      - key: TRUSTED_PROXY_COUNT
+        value: "1"
+      - key: STORAGE_BACKEND
+        value: supabase
+      - key: SUPABASE_BUCKET
+        value: evidence-vault
+      - key: DATABASE_URL
+        fromDatabase:
+          name: tracora-db
+          property: connectionString
 
   # Daily clean-up of abandoned vault objects and expired tokens.
   - type: cron
@@ -81,6 +93,18 @@ services:
     startCommand: flask --app wsgi cleanup-orphans && flask --app wsgi purge-expired
     envVars:
       - fromGroup: tracora-secrets
+      - key: TRACORA_ENV
+        value: production
+      - key: TRUSTED_PROXY_COUNT
+        value: "1"
+      - key: STORAGE_BACKEND
+        value: supabase
+      - key: SUPABASE_BUCKET
+        value: evidence-vault
+      - key: DATABASE_URL
+        fromDatabase:
+          name: tracora-db
+          property: connectionString
 
 databases:
   - name: tracora-db

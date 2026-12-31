@@ -13,7 +13,7 @@ export const auditActor = (a) => displayName(f(a, "actor", "user", "performed_by
 
 export default function AuditPage() {
   const [page, setPage] = useState(1);
-  const [filters, setFilters] = useState({ action: "", from: "", to: "" });
+  const [filters, setFilters] = useState({ event_type: "", since: "", until: "" });
   const [applied, setApplied] = useState(filters);
   const [selected, setSelected] = useState(null);
   const { data, loading, error, reload } = useFetch(() => call(EP.audit.list, { params: { page, ...Object.fromEntries(Object.entries(applied).filter(([, v]) => v)) } }), [page, applied]);
@@ -35,11 +35,10 @@ export default function AuditPage() {
         actions={<AuditVerify />} />
       <Panel flush>
         <form className="tc-toolbar" onSubmit={(e) => { e.preventDefault(); setPage(1); setApplied(filters); }}>
-          <input className="form-control form-control-sm" style={{ maxWidth: 200 }} placeholder="Action (e.g. login)" aria-label="Action filter" value={filters.action} onChange={(e) => setFilters({ ...filters, action: e.target.value })} />
-          <input type="date" className="form-control form-control-sm" style={{ maxWidth: 160 }} aria-label="From date" value={filters.from} onChange={(e) => setFilters({ ...filters, from: e.target.value })} />
-          <input type="date" className="form-control form-control-sm" style={{ maxWidth: 160 }} aria-label="To date" value={filters.to} onChange={(e) => setFilters({ ...filters, to: e.target.value })} />
+          <input className="form-control form-control-sm" style={{ maxWidth: 200 }} placeholder="Event type (e.g. auth.login)" aria-label="Event type filter" value={filters.event_type} onChange={(e) => setFilters({ ...filters, event_type: e.target.value })} />
+          <input type="datetime-local" className="form-control form-control-sm" style={{ maxWidth: 180 }} aria-label="Since" value={filters.since} onChange={(e) => setFilters({ ...filters, since: e.target.value })} />
+          <input type="datetime-local" className="form-control form-control-sm" style={{ maxWidth: 180 }} aria-label="Until" value={filters.until} onChange={(e) => setFilters({ ...filters, until: e.target.value })} />
           <button className="btn btn-ghost btn-sm">Apply</button>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => { const z = { action: "", from: "", to: "" }; setFilters(z); setApplied(z); setPage(1); }}>Clear</button>
         </form>
         {loading ? <Loading rows={6} label="Loading audit events…" /> : error ? <ErrorState error={error} onRetry={reload} /> : (
           <><DataTable columns={cols} rows={rows} onRowClick={setSelected} filterPlaceholder="Search this page…" caption="Audit events"

@@ -66,8 +66,28 @@ api.interceptors.response.use(
       try { data = JSON.parse(await data.text()); } catch { /* keep blob */ }
     }
     const url = error.config?.url || "";
-    const isAuthCall = /\/(login|register|mfa|verify-email|forgot-password|reset-password)/.test(url);
-    if (res.status === 401 && !isAuthCall && session.getToken()) {
+    const isAuthCall = /\/(login|register|login\/mfa|verify-email|password\/forgot|password\/reset|auth\/refresh)/.test(url);
+
+    const retried = error.config?._retry === true;
+    if (res.status === 401 && !isAuthCall && session.getToken() && session.getRefreshToken() && !retried) {
+      error.config._retry = true;
+      try {
+        const refreshToken = session.getRefreshToken();
+        const refreshResponse = await api.post("/auth/refresh", null, {
+          headers: { Authorization: `Bearer ${refreshToken}` },
+        });
+        const payload = refreshResponse.data?.data || refreshResponse.data;
+        if (!payload?.access_token || !payload?.refresh_token) throw new Error("Refresh response did not contain rotated tokens.");
+        session.save({ token: payload.access_token, refreshToken: payload.refresh_token });
+        error.config.headers = error.config.headers || {};
+        error.config.headers.Authorization = `Bearer ${payload.access_token}`;
+        return api.request(error.config);
+      } catch (_) {
+        session.clear();
+        window.dispatchEvent(new CustomEvent(SESSION_EXPIRED_EVENT));
+      }
+    } else if (res.status === 401 && !isAuthCall && session.getToken()) {
+      session.clear();
       window.dispatchEvent(new CustomEvent(SESSION_EXPIRED_EVENT));
     }
     let message = extractMessage(data);

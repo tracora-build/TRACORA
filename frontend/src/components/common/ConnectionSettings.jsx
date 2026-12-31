@@ -10,7 +10,7 @@ export default function ConnectionSettings() {
 
   const save = (e) => {
     e.preventDefault();
-    try { new URL(url); } catch { notify.error("Enter a full URL, e.g. http://localhost:5000/api"); return; }
+    try { new URL(url); } catch { notify.error("Enter a full URL, e.g. http://localhost:5000/api/v1"); return; }
     setApiBase(url); refreshBaseUrl(); notify.success(`API base set to ${url}`); setOpen(false);
   };
   const reset = () => { setApiBase(""); refreshBaseUrl(); setUrl(getApiBase()); notify.info("API base reset to default"); };

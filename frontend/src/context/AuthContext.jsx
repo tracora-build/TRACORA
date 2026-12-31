@@ -10,6 +10,7 @@ const AuthContext = createContext(null);
 export const useAuth = () => useContext(AuthContext);
 
 const unwrapUser = (d) => d?.user || d?.data?.user || d?.data || d;
+const unwrapPayload = (d) => d?.data && typeof d.data === "object" ? d.data : d;
 
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(session.getUser());
@@ -21,7 +22,7 @@ export function AuthProvider({ children }) {
   useEffect(() => {
     if (ready) return;
     let alive = true;
-    call(EP.auth.me)
+    call(EP.users.me)
       .then((res) => { if (!alive) return; const u = unwrapUser(res.data); session.save({ user: u }); setUser(u); })
       .catch(() => { if (alive) clear(); })
       .finally(() => alive && setReady(true));
@@ -48,11 +49,13 @@ export function AuthProvider({ children }) {
 
   /** Finish a login once the backend has granted a session. */
   const establish = useCallback(async (data) => {
-    const token = data?.access_token || data?.token || data?.jwt || data?.data?.access_token;
-    let u = unwrapUser(data?.user ? data : data?.data?.user ? data.data : null);
-    session.save({ token, user: u || undefined });
+    const payload = unwrapPayload(data);
+    const token = payload?.access_token || payload?.token || payload?.jwt;
+    const refreshToken = payload?.refresh_token;
+    let u = payload?.user || unwrapUser(data);
+    session.save({ token, refreshToken, user: u || undefined });
     try {
-      const res = await call(EP.auth.me);
+      const res = await call(EP.users.me);
       u = unwrapUser(res.data);
     } catch (e) {
       if (!u) { session.clear(); throw e; }
@@ -64,7 +67,7 @@ export function AuthProvider({ children }) {
 
   const login = useCallback(async (email, password) => {
     const res = await call(EP.auth.login, { data: { email, password } });
-    const d = res.data;
+    const d = unwrapPayload(res.data);
     const mfaToken = d?.mfa_token || d?.temp_token || d?.challenge_token || d?.mfa_session;
     if (d?.mfa_required || d?.requires_mfa || mfaToken) return { status: "mfa", challenge: { mfa_token: mfaToken, email } };
     if (!(d?.access_token || d?.token || d?.jwt || d?.data?.access_token || d?.user)) {
@@ -81,17 +84,27 @@ export function AuthProvider({ children }) {
   }, [establish]);
 
   const refreshUser = useCallback(async () => {
-    const res = await call(EP.auth.me);
+    const res = await call(EP.users.me);
     const u = unwrapUser(res.data);
     session.save({ user: u });
     setUser(u);
     return u;
   }, []);
 
+  const stepUp = useCallback(async (password, code, recovery = false) => {
+    const payload = { password };
+    if (code?.trim()) {
+      if (recovery) payload.recovery_code = code.trim();
+      else payload.code = code.trim();
+    }
+    const res = await call(EP.auth.stepUp, { data: payload });
+    return res.data?.data || res.data;
+  }, []);
+
   const value = useMemo(() => ({
     user, ready, isAuthenticated: !!user, isAdmin: checkAdmin(user),
-    login, verifyMfa, logout, refreshUser, api,
-  }), [user, ready, login, verifyMfa, logout, refreshUser]);
+    login, verifyMfa, logout, refreshUser, stepUp, api,
+  }), [user, ready, login, verifyMfa, logout, refreshUser, stepUp]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

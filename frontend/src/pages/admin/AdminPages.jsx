@@ -71,24 +71,28 @@ export function UsersPage() {
 }
 
 function UserModal({ user: u, isSelf, onClose, onSaved }) {
+  const { stepUp } = useAuth();
   const [role, setRole] = useState(null); const [active, setActive] = useState(null);
+  const [password, setPassword] = useState(""); const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false); const [error, setError] = useState(null);
   const open = !!u;
   const roleVal = role ?? (u ? roleOf(u) : ""); const activeVal = active ?? (u ? activeOf(u) : undefined);
-  const close = () => { setRole(null); setActive(null); setError(null); onClose(); };
+  const close = () => { setRole(null); setActive(null); setPassword(""); setCode(""); setError(null); onClose(); };
 
   const save = async (e) => {
     e.preventDefault();
-    const payload = {};
-    if (roleVal && roleVal !== roleOf(u)) payload.role = roleVal.trim();
-    if (activeVal !== undefined && activeVal !== activeOf(u)) {
-      if (typeof u.is_active === "boolean") payload.is_active = activeVal;
-      else if (typeof u.active === "boolean") payload.active = activeVal;
-      else payload.status = activeVal ? "active" : "disabled";
-    }
-    if (!Object.keys(payload).length) { setError("No changes to save."); return; }
+    const roleChanged = roleVal && roleVal !== roleOf(u);
+    const activeChanged = activeVal !== undefined && activeVal !== activeOf(u);
+    if (!roleChanged && !activeChanged) { setError("No changes to save."); return; }
     setBusy(true); setError(null);
-    try { await call(EP.users.update(u.id), { data: payload }); notify.success("User updated."); setRole(null); setActive(null); onSaved(); }
+    try {
+      if (roleChanged) {
+        await stepUp(password, code);
+        await call(EP.users.setRole(u.id), { data: { role: roleVal.trim() } });
+      }
+      if (activeChanged) await call(EP.users.setStatus(u.id), { data: { is_active: activeVal } });
+      notify.success("User updated."); setRole(null); setActive(null); onSaved();
+    }
     catch (err) { setError(err); } finally { setBusy(false); }
   };
 
@@ -100,6 +104,12 @@ function UserModal({ user: u, isSelf, onClose, onSaved }) {
         {isSelf && <div className="alert alert-warning small">This is your own account. Changing your role or disabling it could lock you out.</div>}
         <Field label="Role" list="role-opts" value={roleVal} onChange={(e) => setRole(e.target.value)} error={fieldError(error, "role")} hint="Must be a role name defined by the backend." />
         <datalist id="role-opts"><option value="admin" /><option value="investigator" /></datalist>
+        {roleChanged && (
+          <>
+            <PasswordField label="Current password" name="admin-step-up-password" value={password} onChange={(e) => setPassword(e.target.value)} />
+            <Field label="Authenticator code (if MFA is enabled)" name="admin-step-up-code" value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))} inputMode="numeric" autoComplete="one-time-code" />
+          </>
+        )}
         {activeVal !== undefined && (
           <div className="form-check form-switch"><input className="form-check-input" type="checkbox" role="switch" id="u-active" checked={!!activeVal} disabled={isSelf} onChange={(e) => setActive(e.target.checked)} />
             <label className="form-check-label" htmlFor="u-active">Account active</label></div>)}

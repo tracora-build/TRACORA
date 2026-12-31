@@ -54,11 +54,12 @@ export default function AcquirePage() {
 
     const fd = new FormData();
     fd.append("file", file, file.name);
-    fd.append("case_id", caseId);
-    Object.entries(meta).forEach(([k, v]) => v.trim() && fd.append(k, v.trim()));
+    fd.append("description", meta.description.trim());
+    fd.append("source_device", meta.source.trim());
+    fd.append("notes", meta.notes.trim());
     setBusy(true); setProgress(0);
     try {
-      const res = await call(EP.acquisition.upload, { data: fd, config: { timeout: 0, onUploadProgress: (p) => p.total && setProgress(Math.round((p.loaded / p.total) * 100)) } });
+      const res = await call(EP.acquisition.upload(caseId), { data: fd, config: { timeout: 0, onUploadProgress: (p) => p.total && setProgress(Math.round((p.loaded / p.total) * 100)) } });
       const rec = res.data?.evidence || res.data?.data || res.data;
       setResult(rec);
       notify.success("Backend confirmed the evidence acquisition.");
